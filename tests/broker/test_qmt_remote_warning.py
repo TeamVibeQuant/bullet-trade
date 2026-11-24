@@ -440,3 +440,11 @@ def test_remote_qmt_broker_get_open_orders_includes_submitted(monkeypatch):
     orders = broker.get_open_orders()
 
     assert [item["order_id"] for item in orders] == ["oid-submitted"]
+
+
+@pytest.mark.parametrize("method", ["get_orders", "get_trades", "get_positions"])
+def test_remote_query_requires_a_complete_list(monkeypatch, method):
+    broker = RemoteQmtBroker(account_id="acc", config={"token": "test"})
+    monkeypatch.setattr(broker._connection, "request", lambda *args: None)
+    with pytest.raises(RuntimeError, match="未返回完整列表"):
+        getattr(broker, method)()

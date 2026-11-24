@@ -34,6 +34,7 @@ class OrderStatus(Enum):
     canceled = 'canceled'
     rejected = 'rejected'
     held = 'held'
+    reconciled = 'reconciled'  # 已按券商成交和持仓核平，未取得原委托终态
 
 
 class OrderStyle(Enum):

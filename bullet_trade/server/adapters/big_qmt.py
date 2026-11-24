@@ -412,8 +412,7 @@ class BigQmtBrokerAdapter(RemoteBrokerAdapter):
         data = await self.client.post("/positions", self._account_payload(account))
         return [
             _normalize_position(item)
-            for item in _extract_list(data, "positions")
-            if isinstance(item, dict)
+            for item in _extract_list(data, "positions", require_records=True)
         ]
 
     async def list_orders(self, account: AccountContext, filters: Optional[Dict] = None) -> List[Dict]:
@@ -422,8 +421,7 @@ class BigQmtBrokerAdapter(RemoteBrokerAdapter):
         data = await self.client.post("/orders", payload)
         orders = [
             self._apply_local_order_tag(_normalize_order(item))
-            for item in _extract_list(data, "orders")
-            if isinstance(item, dict)
+            for item in _extract_list(data, "orders", require_records=True)
         ]
         return _filter_orders(orders, filters or {})
 
@@ -433,8 +431,7 @@ class BigQmtBrokerAdapter(RemoteBrokerAdapter):
         data = await self.client.post("/trades", payload)
         trades = [
             self._apply_local_order_tag(_normalize_trade(item))
-            for item in _extract_list(data, "trades")
-            if isinstance(item, dict)
+            for item in _extract_list(data, "trades", require_records=True)
         ]
         return _filter_trades(trades, filters or {})
 
@@ -744,17 +741,16 @@ def _extract_dict(value: Any) -> Dict[str, Any]:
     return {"raw": value}
 
 
-def _extract_list(value: Any, preferred_key: str) -> List[Any]:
-    if value is None:
-        return []
-    if isinstance(value, list):
-        return list(value)
+def _extract_list(value: Any, preferred_key: str, *, require_records: bool = False) -> List[Any]:
     if isinstance(value, dict):
-        for key in (preferred_key, "values", "items", "records", "data"):
+        for key in (preferred_key, "values", "items", "records", "data", "value"):
             item = value.get(key)
             if isinstance(item, list):
-                return list(item)
-    return []
+                value = item
+                break
+    if require_records and (not isinstance(value, list) or any(not isinstance(row, dict) for row in value)):
+        raise ValueError(f"QMT 未返回完整的 {preferred_key} 列表")
+    return list(value) if isinstance(value, list) else []
 
 
 def _normalize_trade_day_value(value: Any) -> str:

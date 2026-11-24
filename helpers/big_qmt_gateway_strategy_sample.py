@@ -1658,10 +1658,12 @@ def _try_trade_detail(account_id: str, account_type: str, detail_type: str, sour
     getter = _qmt_global("get_trade_detail_data")
     try:
         if source:
-            rows = list(getter(account_id, account_type, detail_type, source) or [])
+            rows = getter(account_id, account_type, detail_type, source)
         else:
-            rows = list(getter(account_id, account_type, detail_type) or [])
-        return {"ok": True, "rows": rows, "error": None}
+            rows = getter(account_id, account_type, detail_type)
+        if rows is None:
+            raise RuntimeError("QMT trade detail query returned no response")
+        return {"ok": True, "rows": list(rows), "error": None}
     except Exception as exc:
         return {"ok": False, "rows": [], "error": str(exc)}
 
@@ -1695,15 +1697,24 @@ def _row_identity(row: Any, fallback_prefix: str) -> str:
 def _merge_trade_detail_rows(account_id: str, account_type: str, detail_types: List[str], sources: List[Optional[str]]) -> List[Any]:
     rows = []
     seen = set()
+    account_query_ok = False
+    last_error = None
     for detail_type in detail_types:
         for source in sources:
             result = _try_trade_detail(account_id, account_type, detail_type, source)
+            if not result["ok"]:
+                last_error = result["error"]
+                continue
+            if source is None or None not in sources:
+                account_query_ok = True
             for row in result["rows"]:
                 key = str(detail_type).lower() + "|" + _row_identity(row, "row")
                 if key in seen:
                     continue
                 seen.add(key)
                 rows.append(row)
+    if not account_query_ok:
+        raise RuntimeError("QMT account-wide %s query failed: %s" % ("/".join(detail_types), last_error))
     return rows
 
 

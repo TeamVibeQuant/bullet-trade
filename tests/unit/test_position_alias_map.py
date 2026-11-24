@@ -6,27 +6,26 @@ from bullet_trade.core.models import Portfolio, Position, SecurityPositionMap, S
 def test_backtest_portfolio_positions_support_qmt_and_jq_suffix_aliases():
     portfolio = Portfolio(available_cash=1000.0, total_value=1000.0)
     position = Position(
-        security="511880.SH",
+        security="600000.SH",
         total_amount=900,
         closeable_amount=900,
-        avg_cost=100.6,
-        price=100.6,
-        value=90540.0,
+        avg_cost=10.6,
+        price=10.6,
+        value=9540.0,
     )
 
-    portfolio.positions["511880.SH"] = position
-
-    assert "511880.SH" in portfolio.positions
-    assert "511880.XSHG" in portfolio.positions
-    assert portfolio.positions.get("511880.XSHG") is position
-    assert portfolio.positions["511880.XSHG"] is position
-
+    portfolio.subportfolios[0].positions["600000.SH"] = position
     portfolio.update_value()
 
-    assert list(portfolio.positions.keys()) == ["511880.SH"]
+    assert "600000.SH" in portfolio.positions
+    assert "600000.XSHG" in portfolio.positions
+    assert portfolio.positions.get("600000.XSHG") is position
+    assert portfolio.positions["600000.XSHG"] is position
+
+    assert list(portfolio.positions.keys()) == ["600000.SH"]
     assert list(portfolio.positions.values()) == [position]
-    assert portfolio.positions_value == pytest.approx(90540.0)
-    assert portfolio.total_value == pytest.approx(91540.0)
+    assert portfolio.positions_value == pytest.approx(9540.0)
+    assert portfolio.total_value == pytest.approx(10540.0)
 
 
 def test_position_alias_map_updates_existing_alias_without_duplicate_value():

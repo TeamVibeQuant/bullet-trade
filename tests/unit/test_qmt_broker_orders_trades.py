@@ -4,6 +4,16 @@ from bullet_trade.broker.qmt import QmtBroker
 from bullet_trade.core.models import OrderStatus
 
 
+@pytest.mark.parametrize("method", ["get_orders", "get_trades", "get_positions"])
+def test_account_query_failure_is_not_an_empty_snapshot(method):
+    broker = QmtBroker(account_id="demo")
+    broker._connected = True
+    broker._xt_account = object()
+    broker._xt_trader = object()
+    with pytest.raises(RuntimeError, match="QMT 查询未取得回报"):
+        getattr(broker, method)()
+
+
 @pytest.mark.unit
 def test_qmt_broker_get_orders_filters(monkeypatch):
     broker = QmtBroker(account_id="demo")

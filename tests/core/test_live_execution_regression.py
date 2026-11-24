@@ -1,4 +1,4 @@
-"""Offline reproductions of the 2026-11-05 cash/late-fill incident."""
+"""Offline regressions for live order settlement and cash reservations."""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +7,7 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,7 +15,8 @@ from bullet_trade.broker.base import BrokerBase
 from bullet_trade.core.globals import reset_globals
 from bullet_trade.core.live_engine import LiveEngine, _PendingVirtualOrder, _ResolvedOrder
 from bullet_trade.core.live_runtime import (
-    init_live_runtime, close_live_runtime, register_portfolio, register_execution_state, save_g,
+    init_live_runtime, close_live_runtime, register_portfolio, register_execution_state,
+    register_portfolio_price_refresher, save_g,
 )
 from bullet_trade.core.models import Order, Position, SubPortfolio
 from bullet_trade.core.orders import order, clear_order_queue, LimitOrderStyle
@@ -319,6 +321,132 @@ async def test_cancel_acknowledgement_and_missing_order_do_not_release_reservati
     assert engine.get_execution_budget(1)["reserved_cash"] > 10000
 
 
+@pytest.fixture
+def overdue_order(engine):
+    obj, plan = make_order(engine)
+    created_at = datetime.now() - timedelta(minutes=5)
+    engine._execution.orders[obj.order_id].update(broker_id="1631", created_at=created_at.isoformat())
+    engine._pending_virtual_orders["1631"] = _PendingVirtualOrder(obj, plan, created_at)
+    engine.broker.statuses["1631"] = {"security": obj.security, "status": "open", "filled": 0}
+    return obj
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_ack", [False, True], ids=["accepted", "lost_ack"])
+async def test_timeout_cancel_waits_for_settlement_across_restart(engine, overdue_order, tmp_path, lost_ack):
+    engine._loop = asyncio.get_running_loop()
+    cancel = AsyncMock(return_value=True, side_effect=TimeoutError("no reply") if lost_ack else None)
+    engine.broker.cancel_order = cancel
+    if lost_ack:
+        # An unavailable account snapshot also makes the usual autosave skip its refresh.
+        register_portfolio_price_refresher(lambda force_log=False: "skip_save")
+    await engine._order_sync_step()
+    pending = engine._pending_virtual_orders["1631"]
+    pending.last_cancel_at = datetime.now() - timedelta(minutes=1)
+    await engine._order_sync_step()
+    cancel.assert_awaited_once_with("1631")
+    assert engine.get_execution_budget(1)["reserved_cash"] > 10000
+
+    restored = LiveEngine(engine.strategy_path, live_config={"runtime_dir": str(tmp_path / "runtime")})
+    restored.broker = engine.broker
+    restored._loop = asyncio.get_running_loop()
+    restored._restore_subportfolios()
+    register_portfolio(restored._portfolio)
+    register_execution_state(restored._execution.export, restored._execution_lock)
+    report = restored.broker.statuses["1631"]
+    for status in ("open", "canceling", "open"):
+        report.update(status=status, filled=200, price=10)
+        await restored._order_sync_step()
+        assert restored.get_execution_budget(1)["pending_value"] == 8000
+    report.update(status="partly_canceled")
+    await restored._order_sync_step()
+    await restored._order_sync_step()
+    cancel.assert_awaited_once_with("1631")
+    assert "1631" not in restored._pending_virtual_orders
+    assert restored.get_execution_budget(1)["reserved_cash"] == 0
+    assert restored._portfolio.subportfolios[1].positions[overdue_order.security].total_amount == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_snapshot", [False, True], ids=["broker_canceling", "saved_canceling"])
+async def test_canceling_order_survives_stale_open_report(engine, overdue_order, legacy_snapshot):
+    engine._loop = asyncio.get_running_loop()
+    cancel = AsyncMock(return_value=True)
+    engine.broker.cancel_order = cancel
+    if legacy_snapshot:
+        state = engine._execution.export()
+        state["orders"][overdue_order.order_id]["status"] = "canceling"
+        engine._restore_execution_state(state)
+    else:
+        engine.broker.statuses["1631"]["status"] = "canceling"
+        await engine._order_sync_step()
+    engine.broker.statuses["1631"]["status"] = "open"
+    await engine._order_sync_step()
+    cancel.assert_not_awaited()
+    assert "1631" in engine._pending_virtual_orders
+
+
+@pytest.mark.asyncio
+async def test_explicit_cancel_refusal_can_retry_after_cooldown(engine, overdue_order):
+    engine._loop = asyncio.get_running_loop()
+    cancel = AsyncMock(side_effect=[False, True])
+    engine.broker.cancel_order = cancel
+    await engine._order_sync_step()
+    await engine._order_sync_step()
+    cancel.assert_awaited_once_with("1631")
+    pending = engine._pending_virtual_orders["1631"]
+    pending.last_cancel_at = datetime.now() - timedelta(minutes=1)
+    await engine._order_sync_step()
+    assert cancel.await_count == 2
+    pending.last_cancel_at = datetime.now() - timedelta(minutes=1)
+    await engine._order_sync_step()
+    assert cancel.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_broker_canceling_during_inflight_request_survives_late_refusal(engine, overdue_order):
+    engine._loop = asyncio.get_running_loop()
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def late_refusal(order_id):
+        started.set()
+        await finish.wait()
+        return False
+
+    cancel = AsyncMock(side_effect=late_refusal)
+    engine.broker.cancel_order = cancel
+    first_sync = asyncio.create_task(engine._order_sync_step())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        engine.broker.statuses["1631"]["status"] = "canceling"
+        await engine._order_sync_step()
+        engine.broker.statuses["1631"]["status"] = "open"
+    finally:
+        finish.set()
+        await first_sync
+    engine._pending_virtual_orders["1631"].last_cancel_at = datetime.now() - timedelta(minutes=1)
+    await engine._order_sync_step()
+    cancel.assert_awaited_once_with("1631")
+
+
+@pytest.mark.asyncio
+async def test_single_account_timeout_cancel_tracks_order_until_terminal(engine, overdue_order):
+    engine._loop = asyncio.get_running_loop()
+    engine._portfolio.subportfolios.pop(0)
+    engine._execution.orders.pop(overdue_order.order_id)
+    cancel = AsyncMock(return_value=True)
+    engine.broker.cancel_order = cancel
+    await engine._order_sync_step()
+    pending = engine._pending_virtual_orders["1631"]
+    pending.last_cancel_at = datetime.now() - timedelta(minutes=1)
+    await engine._order_sync_step()
+    assert "1631" in engine._pending_virtual_orders
+    engine.broker.statuses["1631"]["status"] = "held"
+    await engine._order_sync_step()
+    cancel.assert_awaited_once_with("1631")
+    assert "1631" not in engine._pending_virtual_orders
+
+
 def test_restart_keeps_fill_watermark_and_reservation_in_same_snapshot(engine, tmp_path):
     obj, plan = make_order(engine)
     engine._execution.orders[obj.order_id]["broker_id"] = "1"
@@ -336,3 +464,174 @@ def test_restart_keeps_fill_watermark_and_reservation_in_same_snapshot(engine, t
     sp = restored._portfolio.subportfolios[1]
     assert sp.positions[obj.security].total_amount == 1000
     assert sp.available_cash == 90000
+
+
+@pytest.fixture
+def restored_sell(engine):
+    security = "000988.XSHE"
+    engine._portfolio.subportfolios[1].positions[security] = Position(
+        security=security, total_amount=38100, closeable_amount=38100, price=57.52)
+    obj, _ = make_order(engine, security=security, amount=38100, price=57.52, is_buy=False)
+    row = engine._execution.orders[obj.order_id]
+    row.update(broker_id="1631", status="canceling", remark="bt:strategy:original",
+               created_at=(datetime.now() - timedelta(days=1)).isoformat())
+    engine._restore_execution_state(engine._execution.export())
+    engine.broker.snapshot = snapshot(engine)
+    engine.broker.get_trades = lambda: []
+    engine.broker.cancel_order = AsyncMock(side_effect=AssertionError("unexpected live cancellation"))
+    return engine._execution.orders[obj.order_id]
+
+
+@pytest.mark.asyncio
+async def test_restart_archives_missing_sell_and_persists_cash_reconciliation(engine, restored_sell, tmp_path):
+    engine._loop = asyncio.get_running_loop()
+    engine.broker.get_order_status = AsyncMock(side_effect=RuntimeError("order not found: 1631"))
+    await engine._order_sync_step()
+    await engine._order_sync_step()
+    assert not engine._pending_virtual_orders
+    assert restored_sell["status"] == "reconciled" and restored_sell["terminal"]
+    assert restored_sell["applied_amount"] == 0
+    assert engine._portfolio.subportfolios[1].positions["000988.XSHE"].total_amount == 38100
+    assert engine.get_execution_budget(1)["cash_ready"]
+    engine.broker.get_order_status.assert_awaited_once_with("1631")
+    engine.broker.cancel_order.assert_not_awaited()
+    persisted = json.loads((tmp_path / "runtime" / "subportfolios.json").read_text(encoding="utf-8"))
+    engine._restore_execution_state(persisted["execution_state"])
+    assert not engine._pending_virtual_orders
+
+
+@pytest.mark.asyncio
+async def test_restart_prioritizes_broker_order_and_applies_partial_terminal_once(engine, restored_sell):
+    engine._loop = asyncio.get_running_loop()
+    engine.broker.statuses["1631"] = {
+        "security": "000988.SZ", "order_remark": restored_sell["remark"],
+        "status": "partly_canceled", "filled": 1000, "price": 60}
+    engine.broker.get_order_status = AsyncMock(side_effect=RuntimeError("order not found: 1631"))
+    await engine._order_sync_step()
+    await engine._order_sync_step()
+    assert restored_sell["terminal"] and restored_sell["applied_amount"] == 1000
+    assert not engine._pending_virtual_orders
+    engine.broker.cancel_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_missing_order_fills_by_trade_id(engine, restored_sell):
+    engine._loop = asyncio.get_running_loop()
+    engine.broker.get_order_status = AsyncMock(side_effect=RuntimeError("order not found: 1631"))
+    trade = {"order_id": "1631", "trade_id": "deal1", "security": "000988.XSHE",
+             "order_remark": restored_sell["remark"], "amount": 1000, "price": 60}
+    engine.broker.get_trades = lambda: [trade, trade]
+    engine.broker.snapshot["positions"][0].update(amount=37100, market_value=37100 * 57.52)
+    engine.broker.snapshot["available_cash"] += 60000
+    engine.broker.snapshot["total_value"] = 160000 + 37100 * 57.52
+    await engine._order_sync_step()
+    await engine._order_sync_step()
+    assert restored_sell["terminal"] and restored_sell["applied_amount"] == 1000
+    assert engine._portfolio.subportfolios[1].positions["000988.XSHE"].total_amount == 37100
+    assert engine._portfolio.subportfolios[1].available_cash == pytest.approx(160000)
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_attach_a_reused_contract_number(engine, restored_sell):
+    engine._loop = asyncio.get_running_loop()
+    engine.broker.statuses["1631"] = {
+        "security": "000988.XSHE", "raw": {"m_strInsertDate": datetime.now().strftime("%Y%m%d")},
+        "order_remark": restored_sell["remark"], "status": "filled", "filled": 38100, "price": 60}
+    await engine._order_sync_step()
+    assert restored_sell["status"] == "reconciled" and restored_sell["applied_amount"] == 0
+    assert engine._portfolio.subportfolios[1].positions["000988.XSHE"].total_amount == 38100
+    engine.broker.cancel_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["orders", "status", "trades", "positions", "quantity", "frozen"])
+async def test_restart_keeps_order_when_evidence_is_incomplete(engine, restored_sell, problem):
+    engine._loop = asyncio.get_running_loop()
+    engine.broker.get_order_status = AsyncMock(side_effect=RuntimeError("order not found: 1631"))
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("QMT unavailable")
+    if problem == "orders":
+        engine.broker.get_orders = unavailable
+    elif problem == "status":
+        engine.broker.get_order_status = AsyncMock(side_effect=TimeoutError("QMT unavailable"))
+    elif problem == "trades":
+        engine.broker.get_trades = unavailable
+    elif problem == "positions":
+        engine.broker.snapshot.pop("positions")
+    elif problem == "frozen":
+        engine.broker.snapshot["positions"][0]["closeable_amount"] = 0
+    else:
+        engine.broker.snapshot["positions"][0]["amount"] -= 100
+    await engine._order_sync_step()
+    assert not restored_sell["terminal"] and "1631" in engine._pending_virtual_orders
+    assert engine.get_execution_budget(1)["pending_sells"] == ["000988.XSHE"]
+    engine.broker.cancel_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broker_visible", [True, False], ids=["keep_working", "clear_missing"])
+async def test_bootstrap_reconciles_before_strategy_loop(engine, restored_sell, tmp_path, monkeypatch, broker_visible):
+    save_g()
+    broker = engine.broker
+    if broker_visible:
+        broker.statuses["1631"] = {"security": "000988.XSHE", "order_remark": restored_sell["remark"],
+                                   "status": "canceling", "filled": 0}
+    else:
+        broker.get_order_status = AsyncMock(side_effect=RuntimeError("order not found: 1631"))
+    restarted = LiveEngine(engine.strategy_path, broker_factory=lambda: broker, live_config={
+        "runtime_dir": str(tmp_path / "runtime"), "order_sync_enabled": False, "g_autosave_enabled": False,
+    })
+
+    async def check_before_first_minute():
+        assert ("1631" in restarted._pending_virtual_orders) == broker_visible
+        saved = json.loads((tmp_path / "runtime" / "subportfolios.json").read_text(encoding="utf-8"))
+        assert saved["execution_state"]["orders"][restored_sell["local_id"]]["terminal"] != broker_visible
+        broker.cancel_order.assert_not_awaited()
+
+    monkeypatch.setattr(restarted, "_start_background_jobs", lambda: None)
+    monkeypatch.setattr(restarted, "_run_loop", check_before_first_minute)
+    await restarted.start()
+
+
+@pytest.mark.asyncio
+async def test_restore_with_two_days_sharing_a_contract_keeps_both_orders(engine, restored_sell):
+    engine._loop = asyncio.get_running_loop()
+    state = engine._execution.export()
+    new = dict(restored_sell, local_id="today", remark="bt:strategy:today",
+               created_at=datetime.now().isoformat(), status="open", amount=1000)
+    state["orders"]["today"] = new
+    engine._pending_virtual_orders.clear()
+    engine._restore_execution_state(state)
+    today_report = {"security": "000988.XSHE", "order_remark": new["remark"], "status": "canceled",
+                    "filled": 0, "raw": {"m_strInsertDate": datetime.now().strftime("%Y%m%d")}}
+    engine.broker.statuses["1631"] = today_report
+    await engine._order_sync_step(on_startup=True)
+    assert not engine._execution.pending()
+    assert engine._execution.orders["today"]["status"] == "canceled"
+    assert engine._execution.orders[restored_sell["local_id"]]["status"] == "reconciled"
+
+
+@pytest.mark.asyncio
+async def test_restart_binds_an_unacknowledged_submission_by_client_remark(engine, restored_sell):
+    engine._loop = asyncio.get_running_loop()
+    state = engine._execution.export()
+    state["orders"][restored_sell["local_id"]]["broker_id"] = None
+    engine._pending_virtual_orders.clear()
+    engine._restore_execution_state(state)
+    engine.broker.statuses["new-id"] = {"security": "000988.XSHE", "status": "open",
+                                        "order_remark": restored_sell["remark"], "filled": 0}
+    await engine._order_sync_step(on_startup=True)
+    assert set(engine._pending_virtual_orders) == {"new-id"}
+    assert engine._execution.orders[restored_sell["local_id"]]["broker_id"] == "new-id"
+    engine.broker.cancel_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fresh_missing_submission_is_not_released_at_restart(engine, restored_sell):
+    engine._loop = asyncio.get_running_loop()
+    engine._pending_virtual_orders["1631"].created_at = datetime.now()
+    restored_sell["created_at"] = datetime.now().isoformat()
+    engine.broker.get_order_status = AsyncMock(side_effect=RuntimeError("order not found: 1631"))
+    await engine._order_sync_step(on_startup=True)
+    assert not restored_sell["terminal"]
+    assert "1631" in engine._pending_virtual_orders

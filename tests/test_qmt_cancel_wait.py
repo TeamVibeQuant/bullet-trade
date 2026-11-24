@@ -1,7 +1,11 @@
+from types import SimpleNamespace
+
 import pytest
 
-from bullet_trade.server.adapters.qmt import QmtBrokerAdapter
+from bullet_trade.broker.qmt import QmtBroker
+from bullet_trade.broker.qmt_remote import RemoteQmtBroker
 from bullet_trade.server.adapters.base import AccountRouter
+from bullet_trade.server.adapters.qmt import QmtBrokerAdapter
 from bullet_trade.server.config import AccountConfig, ServerConfig
 
 
@@ -16,6 +20,26 @@ class _FakeBroker:
         if self._snapshots:
             return self._snapshots.pop(0)
         return {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, expected", [(0, True), (None, True), (True, True),
+                                              (False, False), (-1, False), (1, False)])
+async def test_xtquant_cancel_acknowledgement(result, expected):
+    broker = QmtBroker(account_id="demo")
+    broker._connected = True
+    broker._xt_account = object()
+    broker._xt_trader = SimpleNamespace(cancel_order_stock=lambda account, order_id: result)
+    assert await broker.cancel_order("1631") is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value, expected", [(True, True), (False, False), ({"value": False}, False),
+                                            ({"success": False}, False), ({"value": True}, True)])
+async def test_remote_cancel_acknowledgement(monkeypatch, value, expected):
+    broker = RemoteQmtBroker(account_id="demo", config={"token": "test"})
+    monkeypatch.setattr(broker, "_cancel_sync", lambda order_id: {"dtype": "dict", "value": value})
+    assert await broker.cancel_order("1631") is expected
 
 
 @pytest.mark.asyncio

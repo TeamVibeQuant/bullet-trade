@@ -310,12 +310,12 @@ def _is_snapshot_excluded_position(security: str, excluded: Set[str]) -> bool:
     return any(security == item or security.startswith(item) for item in excluded)
 
 
-def save_subportfolios() -> None:
+def save_subportfolios(*, refresh_from_broker: bool = True) -> None:
     with _execution_state_lock or nullcontext():
-        _save_subportfolios()
+        _save_subportfolios(refresh_from_broker=refresh_from_broker)
 
 
-def _save_subportfolios() -> None:
+def _save_subportfolios(*, refresh_from_broker: bool) -> None:
     """将所有子账户的 positions + cash 序列化为 JSON。"""
     if _runtime_dir is None or _portfolio_ref is None:
         return
@@ -326,7 +326,7 @@ def _save_subportfolios() -> None:
         if not subs or len(subs) <= 1:
             return
 
-        if _portfolio_price_refresher is not None:
+        if refresh_from_broker and _portfolio_price_refresher is not None:
             try:
                 refresh_result = _portfolio_price_refresher(True)
                 if refresh_result == "skip_save":

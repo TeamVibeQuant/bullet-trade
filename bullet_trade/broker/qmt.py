@@ -326,11 +326,7 @@ class QmtBroker(BrokerBase):
     def get_positions(self) -> List[Dict[str, Any]]:
         self._ensure_connected()
         # 与 _build_account_snapshot 对齐，返回已映射的持仓结构
-        try:
-            snapshot = self._build_account_snapshot()
-            return snapshot.get("positions", [])  # type: ignore[return-value]
-        except Exception:
-            return []
+        return self._build_account_snapshot()["positions"]
 
     def get_open_orders(self) -> List[Dict[str, Any]]:
         self._ensure_connected()
@@ -428,17 +424,7 @@ class QmtBroker(BrokerBase):
         security: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         self._ensure_connected()
-        if not self._xt_trader or not self._xt_account:
-            return []
-        trades = None
-        for name in ("query_stock_trades", "get_stock_trades", "query_trades"):
-            fn = getattr(self._xt_trader, name, None)
-            if callable(fn):
-                try:
-                    trades = fn(self._xt_account)  # type: ignore[arg-type]
-                except Exception:
-                    trades = None
-                break
+        trades = self._query_account_rows(("query_stock_trades", "get_stock_trades", "query_trades"))
         if not trades:
             return []
         if isinstance(trades, dict):
@@ -632,7 +618,9 @@ class QmtBroker(BrokerBase):
             )
             log.info(f"撤单请求: order_id={order_id}, sent={target_id}, ok={ok}")
             # xtquant 返回 0/None/True 表示成功，-1/False/其它错误码为失败
-            return ok in (0, None, True)
+            if isinstance(ok, bool):
+                return ok
+            return ok is None or ok == 0
         except Exception as e:
             raise RuntimeError(f"QMT 撤单失败: {e}") from e
 
@@ -1303,22 +1291,32 @@ class QmtBroker(BrokerBase):
         self._ensure_connected()
         return self._build_account_snapshot()
 
-    def sync_orders(self) -> List[Dict[str, Any]]:
-        self._ensure_connected()
-        orders: List[Dict[str, Any]] = []
+    def _query_account_rows(self, names):
+        """Keep a successful empty broker book distinct from an unavailable one."""
         if not self._xt_trader or not self._xt_account:
-            return orders
-        candidates = []
-        for name in ("query_stock_orders", "get_stock_orders", "query_orders"):
+            raise RuntimeError("QMT 交易对象未初始化")
+        saw_empty = False
+        last_error = None
+        for name in names:
             fn = getattr(self._xt_trader, name, None)
             if callable(fn):
                 try:
-                    data = fn(self._xt_account)  # type: ignore
-                except Exception:
-                    data = None
-                if data:
-                    candidates = data
-                    break
+                    rows = fn(self._xt_account)
+                except Exception as exc:
+                    last_error = exc
+                    continue
+                if rows is not None:
+                    if rows:
+                        return rows
+                    saw_empty = True
+        if saw_empty:
+            return []
+        raise RuntimeError(f"QMT 查询未取得回报: {names[0]}") from last_error
+
+    def sync_orders(self) -> List[Dict[str, Any]]:
+        self._ensure_connected()
+        orders: List[Dict[str, Any]] = []
+        candidates = self._query_account_rows(("query_stock_orders", "get_stock_orders", "query_orders"))
         if not candidates:
             return orders
         if isinstance(candidates, dict):
@@ -1463,12 +1461,7 @@ class QmtBroker(BrokerBase):
                 if hasattr(asset, name):
                     total_val = getattr(asset, name)
                     break
-        try:
-            raw_positions = (
-                self._xt_trader.query_stock_positions(self._xt_account) if self._xt_trader else None
-            )  # type: ignore[attr-defined]
-        except Exception:
-            raw_positions = None
+        raw_positions = self._query_account_rows(("query_stock_positions",))
         positions: List[Dict[str, Any]] = []
         try:
             from xtquant import xtdata  # type: ignore

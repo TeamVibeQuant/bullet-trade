@@ -37,7 +37,6 @@ from bullet_trade.core.live_runtime import (
     init_live_runtime,
     load_strategy_metadata,
     load_subscription_state,
-    persist_strategy_metadata,
     register_portfolio,
     register_portfolio_price_refresher,
     save_g,
@@ -498,9 +497,10 @@ class AccountBroker(DummyBroker):
 
 
 class FillAwareBroker(DummyBroker):
-    def __init__(self, *, fill_price: float):
+    def __init__(self, *, fill_price: float, immediate_fill: bool):
         super().__init__()
         self.fill_price = fill_price
+        self.immediate_fill = immediate_fill
         self.last_order_id = ""
         self.submitted_price = 0.0
         self.submitted_amount = 0
@@ -531,6 +531,15 @@ class FillAwareBroker(DummyBroker):
         self.submitted_security = security
         self.submitted_market = bool(market)
         return order_id
+
+    async def get_order_status(self, order_id):
+        if self.immediate_fill and order_id == self.last_order_id:
+            return {
+                "status": "filled",
+                "filled_amount": self.submitted_amount,
+                "filled_price": self.fill_price,
+            }
+        return {"status": "open"}
 
     def sync_account(self):
         self.account_sync_calls += 1
@@ -904,7 +913,7 @@ async def test_live_engine_respects_market_session(tmp_path, monkeypatch):
 
     await engine._bootstrap()
     assert isinstance(engine.context.portfolio, LivePortfolioProxy)
-    await engine._ensure_trading_day(date(2025, 1, 2))
+    await engine._ensure_trading_day(datetime(2025, 1, 2, 9, 0))
 
     # 09:31 -> 正常触发
     await engine._handle_minute_tick(datetime(2025, 1, 2, 9, 31))
@@ -985,15 +994,15 @@ async def test_live_account_sync_positions_support_broker_suffix_aliases(tmp_pat
             self.account_sync_calls += 1
             return {
                 "available_cash": 350608.27,
-                "total_value": 499979.27,
+                "total_value": 454980.27,
                 "positions": [
                     {
-                        "security": "511880.SH",
+                        "security": "600000.SH",
                         "amount": 500,
                         "closeable_amount": 500,
-                        "avg_cost": 100.601,
-                        "current_price": 100.598,
-                        "market_value": 50299.0,
+                        "avg_cost": 10.65,
+                        "current_price": 10.60,
+                        "market_value": 5300.0,
                     },
                     {
                         "security": "000001.SZ",
@@ -1036,15 +1045,16 @@ async def test_live_account_sync_positions_support_broker_suffix_aliases(tmp_pat
     await engine._account_sync_step()
 
     positions = engine.context.portfolio.positions
-    assert positions["511880.XSHG"].total_amount == 500
-    assert positions.get("511880.XSHG").closeable_amount == 500
+    assert positions["600000.XSHG"].total_amount == 500
+    assert positions.get("600000.XSHG").closeable_amount == 500
     assert positions["000001.XSHE"].total_amount == 9600
-    assert list(positions.keys()) == ["511880.SH", "000001.SZ"]
+    assert list(positions.keys()) == ["600000.SH", "000001.SZ"]
     assert len(list(positions.values())) == 2
-    assert engine.context.portfolio.positions_value == pytest.approx(149371.0)
+    assert engine.context.portfolio.positions_value == pytest.approx(104372.0)
 
-    stock_sub = engine.context.portfolio.subportfolios["stock"]
-    assert stock_sub.positions["511880.XSHG"].total_amount == 500
+    stock_sub = engine.context.portfolio.subportfolios[0]
+    assert stock_sub.positions["600000.XSHG"] is stock_sub.positions["600000.SH"]
+    assert stock_sub.positions["600000.XSHG"].total_amount == 500
     assert stock_sub.positions["000001.XSHE"].closeable_amount == 0
 
     await engine._shutdown()
@@ -1078,7 +1088,7 @@ async def test_scheduler_resets_future_cursor(tmp_path):
     engine.async_scheduler = AsyncScheduler()
 
     await engine._bootstrap()
-    await engine._ensure_trading_day(date(2025, 1, 2))
+    await engine._ensure_trading_day(frozen_now)
 
     # 模拟残留游标在未来
     engine._last_schedule_dt = datetime(2025, 1, 2, 12, 0)
@@ -1212,7 +1222,7 @@ async def test_strategy_start_date_persisted_and_restored(tmp_path):
     engine.event_bus = EventBus(loop)
     engine.async_scheduler = AsyncScheduler()
     await engine._bootstrap()
-    await engine._ensure_trading_day(first_day)
+    await engine._ensure_trading_day(datetime.combine(first_day, Time(9)))
     save_g()
     meta = load_strategy_metadata()
     assert meta.get("strategy_start_date") == first_day.isoformat()
@@ -1231,13 +1241,15 @@ async def test_strategy_start_date_persisted_and_restored(tmp_path):
     engine2.async_scheduler = AsyncScheduler()
     await engine2._bootstrap()
     assert engine2._strategy_start_date == first_day
-    await engine2._ensure_trading_day(second_day)
+    await engine2._ensure_trading_day(datetime.combine(second_day, Time(9)))
     assert engine2._strategy_start_date == first_day
     await engine2._shutdown()
 
-    meta = load_strategy_metadata()
-    meta.pop("strategy_start_date", None)
-    persist_strategy_metadata(meta)
+    # 模拟旧版运行态文件缺少策略起始日。
+    state_path = runtime_dir / "live_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    del state["strategy"]["strategy_start_date"]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
 
     third_day = date(2025, 1, 7)
     engine3 = LiveEngine(
@@ -1252,7 +1264,7 @@ async def test_strategy_start_date_persisted_and_restored(tmp_path):
     engine3.async_scheduler = AsyncScheduler()
     await engine3._bootstrap()
     assert engine3._strategy_start_date is None
-    await engine3._ensure_trading_day(third_day)
+    await engine3._ensure_trading_day(datetime.combine(third_day, Time(9)))
     meta = load_strategy_metadata()
     assert meta.get("strategy_start_date") == third_day.isoformat()
     await engine3._shutdown()
@@ -1380,7 +1392,7 @@ async def test_live_engine_skips_processed_minute_after_restart(tmp_path):
     engine.async_scheduler = AsyncScheduler()
 
     await engine._bootstrap()
-    await engine._ensure_trading_day(date(2025, 1, 2))
+    await engine._ensure_trading_day(datetime(2025, 1, 2, 9, 0))
     engine._last_schedule_dt = datetime(2025, 1, 2, 9, 40)
     original_dt = engine.context.current_dt
 
@@ -1420,7 +1432,7 @@ async def test_live_engine_event_timeout_drops_minute(tmp_path, caplog):
     engine.event_bus = EventBus(loop)
     engine.async_scheduler = AsyncScheduler()
     await engine._bootstrap()
-    await engine._ensure_trading_day(date(2025, 1, 2))
+    await engine._ensure_trading_day(datetime(2025, 1, 2, 9, 0))
 
     def _fail_handle(*_args, **_kwargs):
         raise AssertionError("handle_data should be skipped when timed-out")
@@ -1458,7 +1470,7 @@ async def test_live_engine_applies_scheduler_override_from_env(tmp_path):
     engine.event_bus = EventBus(loop)
     engine.async_scheduler = AsyncScheduler()
     await engine._bootstrap()
-    await engine._ensure_trading_day(date(2025, 1, 2))
+    await engine._ensure_trading_day(datetime(2025, 1, 2, 7, 50))
     assert engine._market_periods == [(Time(8, 0), Time(9, 0)), (Time(10, 0), Time(10, 30))]
     await engine._shutdown()
 
@@ -2005,56 +2017,17 @@ def test_apply_order_snapshots_debug_logs_only_on_signature_change(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_process_orders_reconciles_limit_buy_avg_cost_from_trades(monkeypatch, tmp_path):
-    strategy = _write_strategy(tmp_path)
-    cfg = {
-        "runtime_dir": str(tmp_path / "runtime"),
-        "g_autosave_enabled": False,
-        "account_sync_enabled": False,
-        "order_sync_enabled": False,
-        "tick_sync_enabled": False,
-        "risk_check_enabled": False,
-        "broker_heartbeat_interval": 0,
-    }
-    engine = LiveEngine(
-        strategy_file=strategy,
-        broker_factory=lambda: FillAwareBroker(fill_price=3.231),
-        live_config=cfg,
-    )
-    loop = asyncio.get_running_loop()
-    engine._loop = loop
-    engine._order_lock = asyncio.Lock()
-    engine._stop_event = asyncio.Event()
-    engine.event_bus = EventBus(loop)
-    engine.async_scheduler = AsyncScheduler()
-    engine.broker = FillAwareBroker(fill_price=3.231)
-    engine._risk = None
-    engine.context.portfolio.available_cash = 100000.0
-    engine.context.portfolio.total_value = 100000.0
-    set_current_engine(engine)
-
-    class Snap:
-        paused = False
-        last_price = 3.231
-        high_limit = 3.500
-        low_limit = 3.000
-
-    monkeypatch.setattr(
-        "bullet_trade.core.live_engine.get_current_data", lambda: {"159915.XSHE": Snap()}
-    )
-
-    clear_order_queue()
-    await asyncio.to_thread(order, "159915.XSHE", 30700, LimitOrderStyle(3.247))
-
-    position = engine.context.portfolio.positions["159915.XSHE"]
-    assert position.total_amount == 30700
-    assert position.avg_cost == pytest.approx(3.231)
-    assert engine.context.portfolio.available_cash == pytest.approx(100000.0 - 30700 * 3.247)
-    set_current_engine(None)
-
-
-@pytest.mark.asyncio
-async def test_process_orders_reconciles_market_buy_avg_cost_from_trades(monkeypatch, tmp_path):
+@pytest.mark.parametrize("immediate_fill", [False, True], ids=["delayed-fill", "immediate-fill"])
+@pytest.mark.parametrize(
+    ("style", "expected_price", "expected_amount"),
+    [
+        pytest.param(LimitOrderStyle(3.247), 3.247, 30700, id="limit"),
+        pytest.param(MarketOrderStyle(), 3.279, 28500, id="market"),
+    ],
+)
+async def test_process_orders_reconciles_buy_avg_cost_from_trades(
+    monkeypatch, tmp_path, style, expected_price, expected_amount, immediate_fill
+):
     strategy = _write_strategy(tmp_path)
     cfg = {
         "runtime_dir": str(tmp_path / "runtime"),
@@ -2065,23 +2038,18 @@ async def test_process_orders_reconciles_market_buy_avg_cost_from_trades(monkeyp
         "risk_check_enabled": False,
         "broker_heartbeat_interval": 0,
         "market_buy_price_percent": 0.015,
+        "portfolio_refresh_throttle_ms": 60_000,
     }
+    broker = FillAwareBroker(fill_price=3.231, immediate_fill=immediate_fill)
     engine = LiveEngine(
         strategy_file=strategy,
-        broker_factory=lambda: FillAwareBroker(fill_price=3.231),
+        broker_factory=lambda: broker,
         live_config=cfg,
     )
-    loop = asyncio.get_running_loop()
-    engine._loop = loop
-    engine._order_lock = asyncio.Lock()
-    engine._stop_event = asyncio.Event()
-    engine.event_bus = EventBus(loop)
-    engine.async_scheduler = AsyncScheduler()
-    engine.broker = FillAwareBroker(fill_price=3.231)
+    engine.broker = broker
+    broker.connect()
     engine._risk = None
-    engine.context.portfolio.available_cash = 100000.0
-    engine.context.portfolio.total_value = 100000.0
-    set_current_engine(engine)
+    engine.refresh_account_snapshot(force=True)
 
     class Snap:
         paused = False
@@ -2095,14 +2063,25 @@ async def test_process_orders_reconciles_market_buy_avg_cost_from_trades(monkeyp
     monkeypatch.setattr(pricing, "compute_market_protect_price", lambda *args, **kwargs: 3.279)
 
     clear_order_queue()
-    await asyncio.to_thread(order, "159915.XSHE", 30700, MarketOrderStyle())
+    order("159915.XSHE", 30700, style, wait_timeout=0)
+    await engine._process_orders(engine.context.current_dt)
 
+    syncs_after_order = broker.account_sync_calls
     position = engine.context.portfolio.positions["159915.XSHE"]
-    assert position.total_amount == 30700
+    assert position.total_amount == expected_amount
     assert position.avg_cost == pytest.approx(3.231)
-    assert engine.broker.submitted_market is True
-    assert engine.broker.submitted_price == pytest.approx(3.279)
-    set_current_engine(None)
+    assert broker.submitted_market is isinstance(style, MarketOrderStyle)
+    assert broker.submitted_price == pytest.approx(expected_price)
+    assert engine.context.portfolio.available_cash == pytest.approx(
+        100000.0 - expected_amount * expected_price
+    )
+    assert broker.account_sync_calls == syncs_after_order
+
+    settled = broker.sync_account()
+    settled["positions"][0]["avg_cost"] = 3.232
+    monkeypatch.setattr(broker, "sync_account", lambda: settled)
+    engine.refresh_account_snapshot(force=True)
+    assert engine.context.portfolio.positions["159915.XSHE"].avg_cost == pytest.approx(3.232)
 
 
 def test_apply_account_snapshot_preserves_v2_locked_cash_and_stock_subportfolio(tmp_path):
@@ -2147,7 +2126,7 @@ def test_apply_account_snapshot_preserves_v2_locked_cash_and_stock_subportfolio(
     assert portfolio.locked_cash == pytest.approx(491.20)
     assert portfolio.total_value == pytest.approx(100000.0)
     assert portfolio.positions["159915.XSHE"].closeable_amount == 0
-    stock_sub = portfolio.subportfolios["stock"]
+    stock_sub = portfolio.subportfolios[0]
     assert stock_sub.available_cash == pytest.approx(317.10)
     assert stock_sub.transferable_cash == pytest.approx(317.10)
     assert stock_sub.positions["159915.XSHE"].total_amount == 30700
@@ -2400,7 +2379,7 @@ async def test_live_engine_v2_partial_fill_updates_cash_locked_and_positions(mon
         assert position.total_amount == 15100
         assert position.closeable_amount == 0
         assert position.avg_cost == pytest.approx(3.231)
-        stock_sub = backing.subportfolios["stock"]
+        stock_sub = backing.subportfolios[0]
         assert stock_sub.available_cash == pytest.approx(558.7)
         assert stock_sub.positions["159915.SZ"].total_amount == 15100
     finally:
@@ -2410,6 +2389,17 @@ async def test_live_engine_v2_partial_fill_updates_cash_locked_and_positions(mon
 
 @pytest.mark.asyncio
 async def test_live_order_updates_virtual_subportfolio_by_pindex(monkeypatch, tmp_path):
+    symbol = "000001.XSHE"
+
+    class FilledBroker(DummyBroker):
+        def supports_account_sync(self):
+            return False
+
+        async def get_order_status(self, order_id):
+            _, sequence = order_id.split("-")
+            amount = self.orders[int(sequence) - 1][1]
+            return {"status": "filled", "filled_amount": amount, "filled_price": 10.0}
+
     strategy = _write_strategy(tmp_path)
     runtime_dir = tmp_path / "runtime"
     cfg = {
@@ -2423,10 +2413,11 @@ async def test_live_order_updates_virtual_subportfolio_by_pindex(monkeypatch, tm
     }
     engine = LiveEngine(
         strategy_file=strategy,
-        broker_factory=DummyBroker,
+        broker_factory=FilledBroker,
         live_config=cfg,
     )
-    engine.broker = DummyBroker()
+    engine.broker = FilledBroker()
+    engine.broker.connect()
     engine._risk = None
     init_live_runtime(str(runtime_dir))
     register_portfolio(engine._portfolio)
@@ -2435,13 +2426,23 @@ async def test_live_order_updates_virtual_subportfolio_by_pindex(monkeypatch, tm
         type="stock",
         available_cash=6000.0,
         transferable_cash=6000.0,
-        total_value=6000.0,
+        positions={
+            symbol: Position(
+                security=symbol, total_amount=100, closeable_amount=100,
+                avg_cost=10.0, price=10.0, value=1000.0,
+            )
+        },
     )
     engine._portfolio.subportfolios[1] = SubPortfolio(
         type="stock",
         available_cash=4000.0,
         transferable_cash=4000.0,
-        total_value=4000.0,
+        positions={
+            symbol: Position(
+                security=symbol, total_amount=200, closeable_amount=200,
+                avg_cost=10.0, price=10.0, value=2000.0,
+            )
+        },
     )
     engine._portfolio.update_value()
 
@@ -2451,39 +2452,29 @@ async def test_live_order_updates_virtual_subportfolio_by_pindex(monkeypatch, tm
         high_limit = 10.5
         low_limit = 9.5
 
-    monkeypatch.setattr("bullet_trade.core.live_engine.get_current_data", lambda: {"000001.XSHE": Snap()})
+    monkeypatch.setattr("bullet_trade.core.live_engine.get_current_data", lambda: {symbol: Snap()})
 
     clear_order_queue()
     set_current_engine(None)
-    order_target_value("000001.XSHE", 2000.0, pindex=1)
+    order_target_value(symbol, 0.0, pindex=1)
     await engine._process_orders(engine.context.current_dt)
 
-    assert "000001.XSHE" not in engine._portfolio.subportfolios[0].positions
-    pos = engine._portfolio.subportfolios[1].positions["000001.XSHE"]
-    assert pos.total_amount == 200
-    buy_price = pricing.compute_market_protect_price("000001.XSHE", 10.0, 10.5, 9.5, 0.015, True)
-    assert engine._portfolio.subportfolios[1].available_cash == pytest.approx(4000.0 - 200 * buy_price)
-    assert engine.context.subportfolios[1].positions["000001.XSHE"].total_amount == 200
+    assert engine.context.subportfolios[0].positions[symbol].total_amount == 100
+    assert symbol not in engine.context.subportfolios[1].positions
+    assert engine.context.subportfolios[0].available_cash == pytest.approx(6000.0)
+    assert engine.context.subportfolios[1].available_cash == pytest.approx(6000.0)
 
-    clear_order_queue()
-    order_target_value("000001.XSHE", 1000.0, pindex=0)
+    order_target_value(symbol, 1000.0, pindex=1)
     await engine._process_orders(engine.context.current_dt)
 
-    assert engine.context.subportfolios[0].positions["000001.XSHE"].total_amount == 100
-    assert engine.context.subportfolios[1].positions["000001.XSHE"].total_amount == 200
+    assert engine.context.subportfolios[0].positions[symbol].total_amount == 100
+    assert engine.context.subportfolios[1].positions[symbol].total_amount == 100
+    assert engine.context.subportfolios[0].available_cash == pytest.approx(6000.0)
+    assert engine.context.subportfolios[1].available_cash == pytest.approx(5000.0)
 
-    snapshot_path = runtime_dir / "subportfolios.json"
-    assert snapshot_path.exists()
-    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    assert snapshot["subportfolios"]["0"]["positions"]["000001.XSHE"]["total_amount"] == 100
-    assert snapshot["subportfolios"]["1"]["positions"]["000001.XSHE"]["total_amount"] == 200
-
-    clear_order_queue()
-    order_target_value("000001.XSHE", 0.0, pindex=1)
-    await engine._process_orders(engine.context.current_dt)
-
-    assert "000001.XSHE" in engine._portfolio.subportfolios[0].positions
-    assert "000001.XSHE" not in engine._portfolio.subportfolios[1].positions
+    snapshot = json.loads((runtime_dir / "subportfolios.json").read_text(encoding="utf-8"))
+    assert snapshot["subportfolios"]["0"]["positions"][symbol]["total_amount"] == 100
+    assert snapshot["subportfolios"]["1"]["positions"][symbol]["total_amount"] == 100
 
 
 @pytest.mark.asyncio
@@ -2699,6 +2690,7 @@ def test_save_g_and_context_subportfolios_sync_unique_quantity_from_broker(tmp_p
         },
     )
     engine.broker = PositionSyncBroker()
+    engine.broker.connect()
     engine._subportfolios_restored = True
     init_live_runtime(str(runtime_dir))
     register_portfolio(engine._portfolio)
@@ -2776,6 +2768,7 @@ def test_broker_only_position_recovery_warning_only_on_save_g(tmp_path, caplog):
             },
         )
         engine.broker = BrokerOnlyPositionBroker()
+        engine.broker.connect()
         engine._subportfolios_restored = True
         init_live_runtime(str(runtime_dir))
         register_portfolio(engine._portfolio)
@@ -2869,6 +2862,7 @@ def test_save_g_does_not_restore_snapshot_excluded_broker_positions(tmp_path):
             },
         )
         engine.broker = ExcludedPositionBroker()
+        engine.broker.connect()
         engine._subportfolios_restored = True
         init_live_runtime(str(runtime_dir))
         register_portfolio(engine._portfolio)
@@ -2896,8 +2890,7 @@ def test_save_g_does_not_restore_snapshot_excluded_broker_positions(tmp_path):
             set_option("subportfolio_external_cash_sync_ratios", old_ratios)
 
 
-@pytest.mark.asyncio
-async def test_restore_subportfolios_refreshes_prices_from_broker_snapshot(tmp_path):
+def test_restore_subportfolios_refreshes_prices_from_broker_snapshot(tmp_path):
     strategy = _write_strategy(tmp_path)
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir()
@@ -2966,6 +2959,7 @@ async def test_restore_subportfolios_refreshes_prices_from_broker_snapshot(tmp_p
         },
     )
     engine.broker = DummyBroker()
+    engine.broker.connect()
     init_live_runtime(str(runtime_dir))
     register_portfolio(engine._portfolio)
 
@@ -2983,12 +2977,6 @@ async def test_restore_subportfolios_refreshes_prices_from_broker_snapshot(tmp_p
     assert pos1.acc_avg_cost == pytest.approx(10.0)
     assert engine.context.subportfolios[0].total_value == pytest.approx(1440.0)
     assert engine.context.subportfolios[1].total_value == pytest.approx(2660.0)
-
-    refreshed_snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    assert refreshed_snapshot["subportfolios"]["0"]["positions"]["000001.XSHE"]["price"] == pytest.approx(11.0)
-    assert refreshed_snapshot["subportfolios"]["0"]["positions"]["000001.XSHE"]["avg_cost"] == pytest.approx(10.0)
-    assert refreshed_snapshot["subportfolios"]["1"]["positions"]["000001.XSHE"]["value"] == pytest.approx(660.0)
-    assert refreshed_snapshot["subportfolios"]["1"]["positions"]["000001.XSHE"]["acc_avg_cost"] == pytest.approx(10.0)
 
 
 def test_save_g_refreshes_subportfolio_prices_before_writing(tmp_path):

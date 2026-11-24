@@ -174,9 +174,13 @@ class RemoteQmtBroker(BrokerBase):
         return account
 
     def get_positions(self) -> List[Dict[str, Any]]:
-        payload = self._base_payload()
-        resp = self._connection.request("broker.positions", payload)
-        return resp or []
+        return self._query_rows("broker.positions", self._base_payload())
+
+    def _query_rows(self, action: str, payload: Dict) -> List[Dict[str, Any]]:
+        rows = self._connection.request(action, payload)
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise RuntimeError(f"远程券商查询未返回完整列表: {action}")
+        return rows
 
     def get_orders(
         self,
@@ -194,8 +198,7 @@ class RemoteQmtBroker(BrokerBase):
             payload["status"] = getattr(status, "value", status)
         if from_broker:
             payload["from_broker"] = True
-        resp = self._connection.request("broker.orders", payload)
-        return resp or []
+        return self._query_rows("broker.orders", payload)
 
     def get_open_orders(self) -> List[Dict[str, Any]]:
         orders = self.get_orders()
@@ -214,8 +217,7 @@ class RemoteQmtBroker(BrokerBase):
             payload["order_id"] = order_id
         if security:
             payload["security"] = security
-        resp = self._connection.request("broker.trades", payload)
-        return resp or []
+        return self._query_rows("broker.trades", payload)
 
     async def buy(
         self,
@@ -245,16 +247,15 @@ class RemoteQmtBroker(BrokerBase):
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, self._cancel_sync, order_id)
         value = result.get("value") if isinstance(result, dict) else None
-        if isinstance(value, bool):
-            ok = value
-        elif value is None:
-            ok = bool(result.get("success", True)) if isinstance(result, dict) else True
-        else:
-            ok = bool(value)
+        if isinstance(value, dict):
+            # Big QMT wraps its cancellation acknowledgement in a dict payload.
+            value = value.get("value", value.get("success", value))
+        if value is None:
+            value = result.get("success", True) if isinstance(result, dict) else True
         if isinstance(result, dict) and result.get("timed_out"):
             status = result.get("status") or result.get("raw_status") or "unknown"
             log.warning(f"撤单等待超时: order_id={order_id}, status={status}")
-        return ok
+        return bool(value)
 
     async def get_order_status(self, order_id: str) -> Dict[str, Any]:
         loop = asyncio.get_running_loop()

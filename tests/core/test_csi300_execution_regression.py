@@ -4,14 +4,16 @@ from __future__ import annotations
 import ast
 import json
 import os
+import pickle
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
 import pytest
 
-from bullet_trade.core import settings
+from bullet_trade.core import scheduler, settings
 from bullet_trade.core.models import Order, OrderStatus, Position, SubPortfolio
 
 
@@ -21,16 +23,25 @@ def strategy(monkeypatch):
     if not source.exists():
         pytest.skip("Combined CSI300 strategy belongs to the parent application")
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    methods = {"_order_result", "_order_target_value", "_fill_shortfall",
+    methods = {"_order_result", "_order_target_value", "_fill_shortfall", "phase_sell", "_init_positions",
                "_remaining_buy_budget_under_portion", "rebalance_existing_positions", "phase_buy",
-               "_cash_capped_buy_target_value", "_select_buy_candidates",
+               "_cash_capped_buy_target_value", "_select_buy_candidates", "_execution_wait_reason", "_today_sell_plan",
+               "_portion_capped_buy_target_value", "_buy_delta_value", "_execution_budget",
                "_match_special_code", "_is_black_listed", "_is_white_listed",
                "_sync_snapshot_excluded_positions_option", "_active_positions",
-               "_position_market_value", "_managed_portfolio_total_value"}
+               "_position_market_value", "_managed_portfolio_total_value", "_target_managed_portfolio_total_value",
+               "_can_buy_one_lot"}
     functions = {"normalize_special_list_path", "load_special_lists_from_file",
-                 "load_snapshot_excluded_positions"}
+                 "load_snapshot_excluded_positions", "csi300_phase_buy", "csi300_retry_phase_buy",
+                 "_run_csi300_buy_attempt", "set_schedule", "csi300_daily_before_market",
+                 "csi300_phase_sell", "csi300_rebalance_existing_positions", "combined_daily_after_market"}
     definitions = []
     for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in {"CSI300_BUY_RETRY_INTERVAL", "CSI300_BUY_RETRY_COUNT"}
+            for target in node.targets
+        ):
+            definitions.append(node)
         if isinstance(node, ast.FunctionDef) and node.name in functions:
             definitions.append(node)
         if isinstance(node, ast.ClassDef) and node.name in ("CSI300Strategy", "TradeModule"):
@@ -43,12 +54,16 @@ def strategy(monkeypatch):
     ns = {"Optional": Optional, "Order": Order, "OrderStatus": OrderStatus, "log": log,
           "LIVE_MODE": True, "ONLINE_ENV": False, "LIVE_DEBUG": False,
           "LIVE_DEBUG_ACTUALLY_TRADE": False, "CSI300_BUY_CASH_BUFFER": .995,
-          "g": SimpleNamespace(sync_order_wait_timeout=20), "os": os, "json": json,
+          "g": SimpleNamespace(), "os": os, "json": json, "timedelta": timedelta,
+          "SYNC_ORDER_WAIT_TIMEOUT": 20, "LOAD_SPECIAL_LIST_FROM_FILE": True,
+          "TimeExpression": scheduler.TimeExpression, "get_market_periods": scheduler.get_market_periods,
+          "get_time_aliases": scheduler.get_time_aliases, "save_g": lambda: None,
           "set_option": settings.set_option, "BLACKLIST_STOCKS": [], "WHITE_LIST_STOCKS": []}
     # Production imports through the parent repository; use the same settings in these tests.
     monkeypatch.setitem(sys.modules, "third_party.bullet_trade.bullet_trade.core.settings", settings)
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source), "exec"), ns)
     instance = ns["CSI300Strategy"]()
+    ns["g"].csi300_strategy = instance
     instance.pindex = 1
     instance.top_init = 7
     instance.pending_buy_codes = []
@@ -300,3 +315,344 @@ def test_topup_skips_blacklisted_holding_without_dropping_it(strategy):
     assert submitted == [(normal_code, 4500)]
     assert portfolio.positions[black_code].total_amount == 100
     assert len(portfolio.positions) == 2
+
+
+@pytest.fixture
+def rotation(strategy):
+    instance, ns, _, _ = strategy
+    held = ["000657.XSHE", "000988.XSHE", "002916.XSHE", "002938.XSHE", "603986.XSHG", "688521.XSHG"]
+    positions = {code: Position(security=code, total_amount=100, value=2_000_000) for code in held}
+    positions[held[-1]].value = 3_900_544.92
+    portfolio = SubPortfolio(available_cash=4_129_797.47, positions=positions)
+    portfolio.update_value()
+    context = SimpleNamespace(current_dt=datetime(2026, 11, 18, 9, 36), subportfolios={0: SubPortfolio(), 1: portfolio})
+    ns["get_current_data"] = lambda: {}
+    instance._get_today_ranking = lambda ctx: [("601111.XSHG", 1), ("300394.XSHE", .9)]
+    instance._is_paused = instance._is_limit_up = instance._is_limit_down = lambda *args: False
+    instance._get_buy_check_price = lambda *args: 100
+    instance._get_buy_cash_lock_price = lambda *args, **kwargs: 110
+    instance._min_buy_amount = lambda code: 100
+    instance._base_alert_lines = lambda ctx: []
+    instance._format_code_list = str
+    instance._send_feishu_alert = lambda *args, **kwargs: None
+    orders = []
+
+    def fill(ctx, code, target):
+        orders.append((code, target))
+        amount = int(target / 10_000) * 100
+        portfolio.positions[code] = Position(security=code, total_amount=amount, price=100, value=amount * 100)
+        portfolio.available_cash -= amount * 100
+        portfolio.update_value()
+        return "filled"
+
+    instance._order_target_value = fill
+    return context, portfolio, orders
+
+
+def test_nov18_reconciliation_releases_exactly_one_replacement_buy(strategy, rotation, tmp_path):
+    from bullet_trade.core.live_engine import LiveEngine
+
+    instance, ns, _, logs = strategy
+    context, portfolio, orders = rotation
+    engine = LiveEngine(strategy_file=tmp_path / "unused.py", live_config={"runtime_dir": str(tmp_path)})
+    engine._portfolio.subportfolios = context.subportfolios
+    context.portfolio = SimpleNamespace(_engine=engine)
+    del instance._execution_budget  # Exercise the production read-only strategy/engine interface.
+    cash = 4_127_655.70
+    snapshot = {"available_cash": cash, "total_value": 18_055_485.38, "positions": [
+        {"security": s, "amount": p.total_amount, "market_value": p.value} for s, p in portfolio.positions.items()
+    ]}
+    ns["g"].csi300_sell_plan = {"date": context.current_dt.date(), "pairs": {"688082.XSHG": "300394.XSHE"}}
+    assert not engine._reconcile_subportfolio_cash(engine._portfolio, cash, snapshot)
+    assert engine.get_execution_budget(1)["block_reason"] == "cash_nav_mismatch"
+    ns["csi300_phase_buy"](context)
+    ns["csi300_retry_phase_buy"](context)  # Same minute as the original daily task.
+    assert not orders
+    messages = [args[0] % args[1:] for args in logs]
+    assert any("cash_nav_mismatch" in m and "2326763.23" in m for m in messages)
+    assert not any("持仓已达到" in m for m in messages)
+
+    snapshot["total_value"] = cash + portfolio.positions_value
+    engine.broker = SimpleNamespace(
+        supports_account_sync=lambda: True, is_connected=True, sync_account=lambda: snapshot,
+    )
+    engine.refresh_account_snapshot(force=True, reconcile_cash=False)
+    assert engine.get_execution_budget(1)["block_reason"] == "cash_nav_mismatch"
+    assert engine.context.portfolio.available_cash == pytest.approx(cash)
+    assert engine.get_execution_budget(1)["cash_ready"]
+    assert portfolio.available_cash == pytest.approx(cash)
+    context.current_dt += timedelta(minutes=1)
+    ns["csi300_retry_phase_buy"](context)
+    assert not orders
+    context.current_dt += timedelta(minutes=1)
+    ns["csi300_retry_phase_buy"](context)
+    ns["csi300_retry_phase_buy"](context)
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert orders == [("300394.XSHE", pytest.approx(snapshot["total_value"] * .9 / 7))]
+    assert len(portfolio.positions) == 7
+    assert portfolio.positions_value <= portfolio.total_value * .9
+    assert ns["g"].csi300_buy_retry is None
+
+
+@pytest.mark.parametrize("elapsed", [timedelta(minutes=10), timedelta(days=1)])
+def test_persistent_block_expires_without_extending_window(strategy, rotation, elapsed):
+    _, ns, state, _ = strategy
+    context, _, orders = rotation
+    state.update(blocked=True, cash_ready=False, block_reason="positions_before_fill")
+    ns["csi300_phase_buy"](context)
+    initial = context.current_dt
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_phase_buy"](context)  # A repeated primary callback cannot extend the deadline.
+    ns["csi300_retry_phase_buy"](context)
+    context.current_dt = initial + elapsed
+    ns["csi300_retry_phase_buy"](context)
+    assert ns["g"].csi300_buy_retry is None
+    state.update(blocked=False, cash_ready=True, block_reason="")
+    context.current_dt += timedelta(minutes=1)
+    ns["csi300_retry_phase_buy"](context)
+    assert not orders
+
+
+def test_fifth_retry_can_buy_after_four_blocked_retries(strategy, rotation):
+    instance, ns, state, _ = strategy
+    context, _, orders = rotation
+    start = context.current_dt
+    attempts = []
+    phase_buy = instance.phase_buy
+
+    def record_attempt(ctx):
+        attempts.append(ctx.current_dt)
+        return phase_buy(ctx)
+
+    instance.phase_buy = record_attempt
+    state.update(blocked=True, cash_ready=False, block_reason="cash_nav_mismatch")
+    ns["csi300_phase_buy"](context)
+    for minutes in range(1, 13):
+        context.current_dt = start + timedelta(minutes=minutes)
+        if minutes == 10:
+            assert not orders
+            state.update(blocked=False, cash_ready=True, block_reason="")
+        ns["csi300_retry_phase_buy"](context)
+
+    assert attempts == [start + timedelta(minutes=m) for m in (0, 2, 4, 6, 8, 10)]
+    assert len(orders) == 1
+    assert ns["g"].csi300_buy_retry is None
+
+
+def test_retry_slots_during_market_break_expire_without_submitting(strategy, rotation):
+    _, ns, state, _ = strategy
+    context, _, orders = rotation
+    start = context.current_dt.replace(hour=11, minute=28)
+    context.current_dt = start
+    state.update(blocked=True, cash_ready=False, block_reason="cash_nav_mismatch")
+    ns["csi300_phase_buy"](context)
+    state.update(blocked=False, cash_ready=True, block_reason="")
+    for minutes in (2, 4, 6, 8, 10):
+        context.current_dt = start + timedelta(minutes=minutes)
+        ns["csi300_retry_phase_buy"](context)
+    assert not orders
+    assert ns["g"].csi300_buy_retry is None
+
+
+def test_true_portion_limit_and_pending_exposure_have_distinct_outcomes(strategy, rotation):
+    _, ns, state, logs = strategy
+    context, portfolio, orders = rotation
+    state.update(pending_buys=["000657.XSHE"], pending_value=2_400_000, cash_ready=False)
+    ns["csi300_phase_buy"](context)
+    assert ns["g"].csi300_buy_retry and not orders
+    assert any("在途买单已占用" in (args[0] % args[1:]) for args in logs)
+    # By the next poll the actual holdings alone have reached the cap.
+    state.update(pending_buys=[], pending_value=0, cash_ready=True)
+    portfolio.available_cash = 0
+    portfolio.update_value()
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert not orders
+    assert ns["g"].csi300_buy_retry is None
+    assert any("持仓已达到资金比例目标" in (args[0] % args[1:]) for args in logs)
+
+
+@pytest.mark.parametrize("late_sale_completes", [True, False])
+def test_only_fully_exited_sales_release_their_paired_buy(strategy, rotation, late_sale_completes):
+    instance, ns, state, _ = strategy
+    context, portfolio, buys = rotation
+    instance.initialized = True
+    instance.portfolio_value_open_date = context.current_dt.date()
+    instance.K, instance.top_init, instance.exit_threshold = 2, 6, 6
+    instance.use_replace_score_edge = False
+    first_buy, second_buy = "601111.XSHG", "300394.XSHE"
+    ranking = [first_buy, second_buy, *portfolio.positions]
+    first_sell, second_sell = ranking[-1], ranking[-2]
+    instance._get_today_ranking = lambda ctx: [(s, 1.0) for s in ranking]
+    fill_buy = instance._order_target_value
+    sells = []
+
+    def sell_or_buy(ctx, code, target):
+        if target:
+            return fill_buy(ctx, code, target)
+        sells.append(code)
+        if code == first_sell:
+            state.update(pending_sells=[code], cash_ready=False)
+            return "pending"
+        portfolio.available_cash += portfolio.positions.pop(code).value
+        portfolio.update_value()
+        return "filled"
+
+    instance._order_target_value = sell_or_buy
+    context.current_dt -= timedelta(minutes=2)
+    instance.phase_sell(context)
+    instance.phase_sell(context)
+    assert sells == [first_sell, second_sell]
+    assert instance.pending_buy_codes == [second_buy]
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_phase_buy"](context)
+    assert [code for code, _ in buys] == [second_buy]
+    assert ns["g"].csi300_buy_retry
+    state.update(pending_sells=[], cash_ready=True)
+    if late_sale_completes:
+        portfolio.available_cash += portfolio.positions.pop(first_sell).value
+        portfolio.update_value()
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert [code for code, _ in buys] == ([second_buy, first_buy] if late_sale_completes else [second_buy])
+    assert len(portfolio.positions) == instance.top_init
+    assert ns["g"].csi300_buy_retry is None
+
+
+@pytest.mark.parametrize("order_fills", [True, False])
+def test_retry_waits_for_buy_terminal_status_before_replacing_unfilled_order(strategy, rotation, order_fills):
+    instance, ns, state, _ = strategy
+    context, portfolio, fills = rotation
+    fill = instance._order_target_value
+    submissions = []
+
+    def submit(ctx, code, target):
+        submissions.append((code, target))
+        if len(submissions) == 1:
+            state.update(pending_buys=[code], pending_value=target, cash_ready=False)
+            return "pending"
+        return fill(ctx, code, target)
+
+    instance._order_target_value = submit
+    ns["csi300_phase_buy"](context)
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert len(submissions) == 1 and not fills
+    state.update(pending_buys=[], pending_value=0, cash_ready=True)
+    if order_fills:
+        fill(context, *submissions[0])
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert len(submissions) == (1 if order_fills else 2)
+    assert len(fills) == 1 and len(portfolio.positions) == 7
+    assert ns["g"].csi300_buy_retry is None
+
+
+def test_guard_mid_batch_resumes_only_unfilled_slot(strategy, rotation):
+    instance, ns, state, _ = strategy
+    context, portfolio, orders = rotation
+    portfolio.available_cash += portfolio.positions.pop("603986.XSHG").value
+    portfolio.update_value()
+    fill = instance._order_target_value
+
+    def fill_then_block(ctx, code, target):
+        result = fill(ctx, code, target)
+        if len(orders) == 1:
+            state.update(blocked=True, cash_ready=False, block_reason="cash_nav_mismatch")
+        return result
+
+    instance._order_target_value = fill_then_block
+    ns["csi300_phase_buy"](context)
+    assert [s for s, _ in orders] == ["601111.XSHG"]
+    context.current_dt += timedelta(minutes=2)
+    state.update(blocked=False, cash_ready=True, block_reason="")
+    ns["csi300_retry_phase_buy"](context)
+    assert [s for s, _ in orders] == ["601111.XSHG", "300394.XSHE"]
+    assert ns["g"].csi300_buy_retry is None
+
+
+def test_restart_after_submission_uses_original_window_and_pending_order(strategy, rotation):
+    instance, ns, state, _ = strategy
+    context, _, fills = rotation
+    plan = {"date": context.current_dt.date(), "pairs": {"688082.XSHG": "300394.XSHE"}}
+    ns["g"].csi300_sell_plan = plan
+    checkpoint = []
+    fill = instance._order_target_value
+
+    def interrupt_after_submit(ctx, code, target):
+        # The live engine checkpoints g alongside its order reservation before broker I/O.
+        checkpoint.append(pickle.dumps((ns["g"].csi300_buy_retry, ns["g"].csi300_sell_plan)))
+        state.update(pending_buys=[code], pending_value=target, cash_ready=False)
+        raise RuntimeError("interrupted")
+
+    instance._order_target_value = interrupt_after_submit
+    with pytest.raises(RuntimeError, match="interrupted"):
+        ns["csi300_phase_buy"](context)
+    retry, plan = pickle.loads(checkpoint[0])
+    ns["g"] = SimpleNamespace(csi300_strategy=instance, csi300_buy_retry=retry, csi300_sell_plan=plan)
+    instance.pending_buy_codes = []
+    instance._order_target_value = fill
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert not fills
+    assert ns["g"].csi300_buy_retry["deadline"] == datetime(2026, 11, 18, 9, 46)
+    state.update(pending_buys=[], pending_value=0, cash_ready=True)  # Broker confirms cancellation without a fill.
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert [code for code, _ in fills] == ["300394.XSHE"]
+
+
+@pytest.mark.parametrize(("minutes_after_buy", "expected_orders"), [(2, 1), (6, 0)])
+def test_restored_five_minute_window_keeps_its_saved_deadline(strategy, rotation, minutes_after_buy, expected_orders):
+    _, ns, _, _ = strategy
+    context, _, orders = rotation
+    start = context.current_dt
+    ns["g"].csi300_buy_retry = {
+        "last_attempt": start, "deadline": start + timedelta(minutes=5), "reason": "cash_nav_mismatch",
+    }
+    context.current_dt = start + timedelta(minutes=minutes_after_buy)
+    ns["csi300_retry_phase_buy"](context)
+    assert len(orders) == expected_orders
+    assert ns["g"].csi300_buy_retry is None
+
+
+def test_initial_allocation_reserves_slot_and_weight_for_pending_buy(strategy, rotation):
+    instance, _, state, _ = strategy
+    context, portfolio, orders = rotation
+    instance.top_init = 2
+    portfolio.positions.clear()
+    portfolio.available_cash = 1_000_000
+    portfolio.update_value()
+    state.update(pending_buys=["601111.XSHG"], pending_value=200_000, cash_ready=False)
+    assert instance._init_positions(context)
+    assert orders == [("300394.XSHE", pytest.approx(450_000))]
+
+
+@pytest.mark.parametrize(("live", "debug", "buy_time", "expected_buy_time"), [
+    (True, False, "09:36", "09:36"),
+    (True, False, "14:22", "14:22"),
+    (True, False, "14:22:30", "14:22:30"),
+    (True, False, "open+6m", "09:36"),
+    (True, True, "14:22", "09:56"),
+    (False, False, "14:22", "14:22"),
+])
+def test_retry_schedule_follows_the_primary_buy(strategy, monkeypatch, live, debug, buy_time, expected_buy_time):
+    _, ns, _, _ = strategy
+    monkeypatch.setattr(scheduler, "_tasks", [])
+    ns.update(
+        LIVE_MODE=live, LIVE_DEBUG=debug, times=["09:54", "09:55", "09:56", "09:57"],
+        CSI300_SELL_TIME="09:34", CSI300_EXISTING_REBALANCE_TIME="09:35",
+        CSI300_BUY_TIME=buy_time, run_daily=scheduler.run_daily,
+    )
+    day = datetime(2026, 11, 18)
+    ns["set_schedule"](SimpleNamespace(current_dt=day))
+    schedule = scheduler.generate_daily_schedule(day)
+
+    def trigger_times(callback):
+        return [when for when, tasks in schedule.items() for task in tasks if task.func is callback]
+
+    buy_at = datetime.fromisoformat(f"{day.date()}T{expected_buy_time}")
+    assert trigger_times(ns["csi300_phase_buy"]) == [buy_at]
+    expected = [buy_at + timedelta(minutes=m) for m in (2, 4, 6, 8, 10)] if live else []
+    assert trigger_times(ns["csi300_retry_phase_buy"]) == expected

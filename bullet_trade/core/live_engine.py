@@ -41,8 +41,13 @@ from .events import (
     TradingDayStartEvent,
 )
 from .globals import g, log
-from .models import Context, Portfolio, Position, Order, Trade, OrderStyle, OrderStatus
+from .models import (
+    Context, Portfolio, Position, Order, Trade, OrderStyle, OrderStatus, SecurityPositionMap, security_code_aliases,
+)
 from .live_execution import ExecutionLedger, TERMINAL, number
+from .live_order_recovery import (
+    broker_id, cumulative_trade_fill, has_unresolved_freeze, matching_records, position_totals,
+)
 from .runtime import set_current_engine
 from .scheduler import (
     get_market_periods,
@@ -81,6 +86,7 @@ from .live_runtime import (
     start_g_autosave,
     close_live_runtime,
     save_g,
+    save_subportfolios,
     register_portfolio,
     register_portfolio_price_refresher,
     register_execution_state,
@@ -196,6 +202,7 @@ class _PendingVirtualOrder:
     last_seen_in_broker_orders: Optional[datetime] = None
     last_open_log_at: Optional[datetime] = None
     last_cancel_at: Optional[datetime] = None
+    restored: bool = False
 
 
 def _execution_locked(method):
@@ -455,6 +462,8 @@ class LiveEngine:
         register_portfolio_price_refresher(
             lambda force_log=False: self._refresh_subportfolio_snapshot_for_save(force_log=force_log)
         )
+        if self._pending_virtual_orders:
+            await self._order_sync_step(on_startup=True)
         self._dedupe_scheduler_tasks()
 
         # 若策略已通过 run_daily/run_weekly 注册了相同函数，则避免 LiveEngine 再直接调用，防止重复触发
@@ -867,6 +876,7 @@ class LiveEngine:
                             row["remark"] = remark
                         save_g()
                     if plan.is_buy:
+                        pre_amount, pre_avg_cost = self._current_position_state(plan.security)
                         order_id = await self.broker.buy(
                             plan.security,
                             plan.amount,
@@ -969,15 +979,11 @@ class LiveEngine:
                         meta = submitted_buys.setdefault(
                             plan.security,
                             {
-                                "pre_amount": 0,
-                                "pre_avg_cost": 0.0,
+                                "pre_amount": pre_amount,
+                                "pre_avg_cost": pre_avg_cost,
                                 "broker_order_ids": [],
                             },
                         )
-                        if not meta["broker_order_ids"]:
-                            pre_amount, pre_avg_cost = self._current_position_state(plan.security)
-                            meta["pre_amount"] = pre_amount
-                            meta["pre_avg_cost"] = pre_avg_cost
                         meta["broker_order_ids"].append(str(order_id))
                 except Exception as exc:
                     log.error(f"委托失败 {order.security}: {exc}")
@@ -1412,6 +1418,13 @@ class LiveEngine:
                 resolved_cost=resolved_cost,
             )
 
+    def _mapped_local_order_id(self, record: Dict[str, Any]) -> Optional[str]:
+        key = self._broker_order_index.get(broker_id(record))
+        row = self._execution.orders.get(key)
+        if row is not None and not matching_records(row, [record], datetime.now().date()):
+            return None
+        return key
+
     def _apply_order_snapshots(self, snapshots: List[Dict[str, Any]]) -> None:
         if not snapshots:
             return
@@ -1421,7 +1434,7 @@ class LiveEngine:
             broker_oid = snap.get("order_id") or snap.get("entrust_id")
             if not broker_oid:
                 continue
-            mapped_oid = self._broker_order_index.get(str(broker_oid))
+            mapped_oid = self._mapped_local_order_id(snap)
             if not mapped_oid:
                 continue
             order = self._orders.get(mapped_oid)
@@ -1429,6 +1442,8 @@ class LiveEngine:
                 continue
             status = snap.get("status") or snap.get("state")
             if status is not None:
+                if self._status_to_text(status) == OrderStatus.canceling.value:
+                    self._set_cancel_request_state(order, OrderStatus.canceling.value)
                 try:
                     order.status = self._coerce_status(status)
                 except Exception:
@@ -1693,7 +1708,7 @@ class LiveEngine:
             broker_oid_str = str(broker_oid)
             if target_id and broker_oid_str != target_id:
                 continue
-            mapped_oid = self._broker_order_index.get(broker_oid_str)
+            mapped_oid = self._mapped_local_order_id(snap)
             order = self._build_broker_order_view(snap, broker_oid_str, mapped_oid)
             if not order:
                 continue
@@ -1716,7 +1731,7 @@ class LiveEngine:
             return None
         mapped_order_id = str(order_id) if order_id is not None else ""
         if order_id is not None:
-            mapped_order_id = self._broker_order_index.get(str(order_id), str(order_id))
+            mapped_order_id = self._mapped_local_order_id(snapshot) or str(order_id)
         amount = snapshot.get("amount") or snapshot.get("volume") or snapshot.get("trade_volume") or 0
         price = snapshot.get("price") or snapshot.get("trade_price") or 0.0
         raw_time = snapshot.get("time") or snapshot.get("trade_time")
@@ -1994,15 +2009,19 @@ class LiveEngine:
                 cash = min(cash, max(0.0, self._execution.observed_broker_cash))
             rejected_this_minute = (self._buy_blocked_at is not None
                                    and self.context.current_dt <= self._buy_blocked_at)
-            blocked = rejected_this_minute or self._execution.block_reason in {
-                "cash_nav_mismatch", "positions_before_fill", "missing_cash", "broker_cash_rejected"}
-            blocked = blocked or any(r.get("accounting_error") for r in self._execution.pending())
+            all_pending = self._execution.pending()
+            block_reason = self._execution.block_reason
+            if block_reason not in {"cash_nav_mismatch", "positions_before_fill", "missing_cash", "broker_cash_rejected"}:
+                block_reason = next((r["accounting_error"] for r in all_pending
+                                     if r.get("accounting_error")), "")
+            if rejected_this_minute and not block_reason:
+                block_reason = "buy_rejected_this_minute"
             return {"available_cash": cash, "reserved_cash": self._execution.reserved_cash(pindex),
                     "pending_value": self._execution.pending_value(pindex),
                     "pending_buys": [r["security"] for r in pending if r["is_buy"]],
                     "pending_sells": [r["security"] for r in pending if not r["is_buy"]],
-                    "blocked": blocked, "cash_ready": not self._execution.cash_pending
-                    and not self._execution.pending() and not blocked}
+                    "blocked": bool(block_reason), "block_reason": block_reason,
+                    "cash_ready": not (self._execution.cash_pending or all_pending or block_reason)}
 
     def _record_buy_cash_rejection(self, message: str) -> None:
         self._buy_blocked_at = self.context.current_dt
@@ -2019,6 +2038,9 @@ class LiveEngine:
         for key, row in self._execution.orders.items():
             if row["terminal"]:
                 continue
+            if row["status"] == OrderStatus.canceling.value:
+                # Older snapshots only recorded the broker status.
+                row["cancel_request_state"] = OrderStatus.canceling.value
             order = Order(order_id=key, security=row["security"], amount=row["amount"],
                           filled=row["applied_amount"], price=row.get("price") or row["last_price"],
                           status=row["status"], is_buy=row["is_buy"], pindex=row["pindex"],
@@ -2027,11 +2049,15 @@ class LiveEngine:
             plan = _ResolvedOrder(**{name: row[name] for name in _ResolvedOrder.__dataclass_fields__})
             self._register_order(order)
             broker_id = row.get("broker_id")
-            if broker_id:
+            pending_id = "unknown:" + key
+            tracked = self._pending_virtual_orders.get(str(broker_id))
+            if broker_id and (tracked is None or
+                              (isinstance(tracked, _PendingVirtualOrder) and tracked.order.order_id == key)):
+                pending_id = str(broker_id)
                 order._broker_order_id = broker_id
-                self._broker_order_index[str(broker_id)] = key
-            self._pending_virtual_orders[str(broker_id or "unknown:" + key)] = _PendingVirtualOrder(
-                order=order, plan=plan, created_at=order.add_time, last_status=row["status"])
+                self._broker_order_index[pending_id] = key
+            self._pending_virtual_orders[pending_id] = _PendingVirtualOrder(
+                order=order, plan=plan, created_at=order.add_time, last_status=row["status"], restored=True)
         log.info("恢复执行账本: 待确认订单=%d, 预留现金=%.2f, 待资金对账=%s",
                  len(self._pending_virtual_orders), self._execution.reserved_cash(), self._execution.cash_pending)
 
@@ -2234,6 +2260,8 @@ class LiveEngine:
         self, order: Order, plan: _ResolvedOrder,
         status_snapshot: Optional[Dict[str, Any]] = None, *, log_waiting: bool = True,
     ) -> bool:
+        if self._status_to_text((status_snapshot or {}).get("status")) == OrderStatus.canceling.value:
+            self._set_cancel_request_state(order, OrderStatus.canceling.value)
         if len(self._portfolio_backing().subportfolios) <= 1:
             return self._apply_single_account_fill(order, plan, status_snapshot, log_waiting=log_waiting)
         with self._execution_lock:
@@ -2633,15 +2661,36 @@ class LiveEngine:
             else:
                 self._last_account_refresh = datetime.now()
 
-    async def _order_sync_step(self) -> None:
+    async def _order_sync_step(self, *, on_startup: bool = False) -> None:
         if not self.broker or not self.broker.supports_orders_sync():
             return
         assert self._loop is not None
+        now = datetime.now()
+        recovering = {
+            key for key, pending in self._pending_virtual_orders.items()
+            if isinstance(pending, _PendingVirtualOrder)
+            and (pending.restored or pending.created_at.date() < now.date())
+            and str(pending.order.order_id) in self._execution.orders
+        }
         try:
-            broker_orders = await self._run_blocking(self._sync_orders_from_broker)
+            getter = getattr(self.broker, "get_orders", None)
+            if recovering and callable(getter) and getattr(getter, "__func__", None) is not BrokerBase.get_orders:
+                # The usual strategy query tolerates failures by returning an empty list.
+                broker_orders = await self._run_blocking(lambda: getter(from_broker=True))
+                if not isinstance(broker_orders, list) or any(
+                    not isinstance(item, dict) or not (broker_id(item) or item.get("order_remark"))
+                    for item in broker_orders
+                ):
+                    raise ValueError("券商委托全量快照不完整")
+            else:
+                recovering.clear()
+                broker_orders = await self._run_blocking(self._sync_orders_from_broker)
             if broker_orders:
                 self._apply_order_snapshots(broker_orders)
         except Exception as exc:
+            if recovering:
+                log.warning("恢复待确认订单时查询券商委托失败，保留本地记录: %s", exc)
+                return
             log.warning(f"订单同步失败，准备检查券商连接: {exc}")
             await self._reconnect_broker(f"order-sync failed: {exc}")
             return
@@ -2651,10 +2700,9 @@ class LiveEngine:
 
         dirty = False
         stale_removed = False
-        now = datetime.now()
+        missing = {}
         timeout_s = self._pending_order_timeout_seconds()
         visible_order_ids = self._extract_broker_order_ids(broker_orders)
-        terminal_statuses = {"filled", "cancelled", "canceled", "rejected", "partly_canceled"}
         for order_id, pending_value in list(self._pending_virtual_orders.items()):
             pending = self._coerce_pending_virtual_order(order_id, pending_value)
             if pending is None:
@@ -2662,25 +2710,49 @@ class LiveEngine:
                 continue
             order = pending.order
             plan = pending.plan
-            if order_id.startswith("unknown:"):
-                row = self._execution.orders.get(str(order.order_id), {})
-                matches = [snap for snap in (broker_orders or []) if row.get("remark") and
-                           (snap.get("order_remark") or snap.get("remark")) == row["remark"]]
-                if len(matches) != 1 or not matches[0].get("order_id"):
+            row = self._execution.orders.get(str(order.order_id), {})
+            previous_status = row.get("status")
+            status_dict = None
+            resolved_id = order_id
+            if order_id in recovering:
+                try:
+                    status_dict = await self._recovered_order_status(row, broker_orders, now.date())
+                except Exception as exc:
+                    if self._should_log_pending_order_waiting(pending, now):
+                        log.warning("恢复委托时查单失败，继续跟踪: order_id=%s, err=%s", order_id, exc)
                     continue
-                resolved_id = str(matches[0]["order_id"])
+                if status_dict is None:
+                    if self._should_log_pending_order_waiting(pending, now):
+                        log.warning("券商委托标识或状态不完整，保留待确认记录: order_id=%s", order_id)
+                    continue
+                if not status_dict:
+                    if (now - pending.created_at).total_seconds() >= timeout_s:
+                        missing[order_id] = pending
+                    continue
+                resolved_id = broker_id(status_dict)
+            elif order_id.startswith("unknown:"):
+                matches = matching_records(row, broker_orders, now.date()) if row.get("remark") else []
+                if not matches or len(matches) != 1 or not broker_id(matches[0]):
+                    continue
+                resolved_id = broker_id(matches[0])
+            if resolved_id != order_id and resolved_id not in self._pending_virtual_orders:
                 self._pending_virtual_orders.pop(order_id, None)
                 self._pending_virtual_orders[resolved_id] = pending
+                if self._broker_order_index.get(order_id) == order.order_id:
+                    self._broker_order_index.pop(order_id)
                 row["broker_id"] = resolved_id
                 self._broker_order_index[resolved_id] = order.order_id
                 order._broker_order_id = resolved_id
                 order_id = resolved_id
                 dirty = True
+            elif resolved_id != order_id and status_dict is None:
+                continue
             broker_visible = visible_order_ids is not None and order_id in visible_order_ids
             if broker_visible:
                 pending.last_seen_in_broker_orders = now
             try:
-                status_dict = await self.broker.get_order_status(order_id)
+                if status_dict is None:
+                    status_dict = await self.broker.get_order_status(order_id)
                 status_dict = status_dict or {}
             except Exception as exc:
                 log.debug(f"同步待确认订单状态失败: order_id={order_id}, err={exc}")
@@ -2701,12 +2773,14 @@ class LiveEngine:
                 dirty = True
                 self._suppress_cash_reconcile_until = datetime.now() + timedelta(seconds=30)
                 self._suppress_position_sync_until = datetime.now() + timedelta(seconds=30)
+            if pending.restored and previous_status != row.get("status"):
+                dirty = True
             ledger_row = self._execution.orders.get(str(order.order_id))
-            terminal = ledger_row["terminal"] if ledger_row is not None else status_text in terminal_statuses
+            terminal = ledger_row["terminal"] if ledger_row is not None else status_text in TERMINAL
             if terminal:
                 self._pending_virtual_orders.pop(order_id, None)
                 dirty = True
-            elif (now - pending.created_at).total_seconds() >= timeout_s:
+            elif not on_startup and resolved_id == order_id and (now - pending.created_at).total_seconds() >= timeout_s:
                 removed = await self._expire_pending_virtual_order(
                     order_id,
                     pending,
@@ -2717,6 +2791,9 @@ class LiveEngine:
                 )
                 stale_removed = stale_removed or removed
 
+        if missing:
+            dirty = await self._reconcile_missing_orders(missing, now) or dirty
+
         if stale_removed:
             try:
                 self.refresh_account_snapshot(force=True, reconcile_cash=False)
@@ -2725,9 +2802,116 @@ class LiveEngine:
 
         if dirty or stale_removed:
             try:
-                save_g()
+                if recovering:
+                    save_subportfolios(refresh_from_broker=False)
+                else:
+                    save_g()
             except Exception as exc:
                 log.debug(f"订单同步后保存运行态失败: {exc}")
+
+    async def _recovered_order_status(self, row, broker_orders, today):
+        """Prefer the full broker book. Only a definite miss can enter position reconciliation."""
+        matches = matching_records(row, broker_orders, today)
+        if matches is None or len(matches) > 1:
+            return None
+        if matches:
+            match = matches[0]
+            return match if broker_id(match) and match.get("status") else None
+        oid = row.get("broker_id")
+        if not oid:
+            return {}
+        try:
+            status = await self.broker.get_order_status(str(oid))
+        except Exception as exc:
+            if str(exc).strip().lower() == f"order not found: {oid}" or getattr(exc, "code", "") == "ORDER_NOT_FOUND":
+                return {}
+            raise
+        if not isinstance(status, dict):
+            raise ValueError("券商单笔查单回报不完整")
+        if not status:
+            return {}
+        status = {"order_id": str(oid), **status}
+        matches = matching_records(row, [status], today)
+        if matches is None or (matches and not status.get("status")):
+            return None
+        return status if matches else {}
+
+    async def _reconcile_missing_orders(self, missing, now):
+        getter = getattr(self.broker, "get_trades", None)
+        if (not self.broker.supports_account_sync() or not callable(getter)
+                or getattr(getter, "__func__", None) is BrokerBase.get_trades):
+            return False
+        try:
+            trades = await self._run_blocking(getter)
+            if not isinstance(trades, list) or any(
+                not isinstance(t, dict) or not (broker_id(t) or t.get("order_remark")) for t in trades
+            ):
+                raise ValueError("券商成交明细不完整")
+            account = await self._run_blocking(self.broker.sync_account)
+            quantities = position_totals(account)
+        except Exception as exc:
+            if any(self._should_log_pending_order_waiting(p, now) for p in missing.values()):
+                log.warning("核对缺失委托时未取得完整券商数据，保留本地记录: %s", exc)
+            return False
+
+        dirty = False
+        removed = False
+        with self._execution_lock:
+            for oid, pending in missing.items():
+                if self._pending_virtual_orders.get(oid) is not pending:
+                    continue
+                if self._active_order_submissions or (pending.last_status_at and pending.last_status_at >= now):
+                    continue
+                order = pending.order
+                row = self._execution.orders[str(order.order_id)]
+                fills = matching_records(row, trades, now.date())
+                if fills is None:
+                    continue
+                if fills:
+                    if len({broker_id(fill) for fill in fills if broker_id(fill)}) > 1:
+                        continue
+                    try:
+                        fill = cumulative_trade_fill(fills)
+                    except ValueError as exc:
+                        log.warning("委托成交回报不一致，保留待确认记录: order_id=%s, err=%s", oid, exc)
+                        continue
+                    if not row["applied_amount"] <= fill["filled"] <= row["amount"]:
+                        continue
+                    fill["status"] = "filled" if fill["filled"] == row["amount"] else "filling"
+                    dirty = self._apply_virtual_order_fill(order, pending.plan, fill, log_waiting=False) or dirty
+                    if row["applied_amount"] != fill["filled"]:
+                        continue
+                if not row["terminal"]:
+                    symbols = security_code_aliases(row["security"])
+                    broker_qty = sum(quantities.get(s, 0) for s in symbols)
+                    local_qty = sum(
+                        pos.total_amount for sp in self._portfolio_backing().subportfolios.values()
+                        for s, pos in sp.positions.items() if s in symbols
+                    )
+                    opposite_pending = any(p.plan.security in symbols and p.plan.is_buy != row["is_buy"]
+                                           for p in missing.values())
+                    if (local_qty != broker_qty or opposite_pending or has_unresolved_freeze(account, row, now.date())
+                            or row.get("accounting_error") or row["status"] == "settlement_pending"):
+                        if self._should_log_pending_order_waiting(pending, now):
+                            log.warning("缺失委托尚未核平: order_id=%s, stock=%s, 本地持仓=%s, 券商持仓=%s",
+                                        oid, row["security"], local_qty, broker_qty)
+                        continue
+                    row["status_before_reconciliation"] = pending.last_status
+                    row.update(status=OrderStatus.reconciled.value, terminal=True)
+                    order.status = OrderStatus.reconciled
+                row["reconciled_at"] = now.isoformat()
+                self._pending_virtual_orders.pop(oid)
+                order._broker_order_id = None
+                if self._broker_order_index.get(oid) == order.order_id:
+                    self._broker_order_index.pop(oid)
+                removed = True
+                log.info("已按券商成交和持仓清理本地待确认订单: order_id=%s, stock=%s, 累计成交=%d/%d",
+                         oid, row["security"], row["applied_amount"], row["amount"])
+        if removed:
+            # Account reconciliation may save the portfolio. Release the ledger lock
+            # before taking the runtime save lock, as in the regular account sync.
+            self._apply_account_snapshot(account)
+        return dirty or removed
 
     def _coerce_pending_virtual_order(
         self,
@@ -2802,6 +2986,20 @@ class LiveEngine:
             return True
         return False
 
+    def _set_cancel_request_state(self, order: Order, new_state: Optional[str]) -> bool:
+        """Record a request before dispatch and retain broker-confirmed cancellation in progress."""
+        with self._execution_lock:
+            row = self._execution.orders.get(str(order.order_id))
+            state = row if row is not None else order.extra
+            current = state.get("cancel_request_state")
+            if current == new_state or current == OrderStatus.canceling.value:
+                return False
+            state["cancel_request_state"] = new_state
+        if row is not None:
+            # Checkpoint the current ledger even when the broker cannot refresh the account.
+            save_subportfolios(refresh_from_broker=False)
+        return True
+
     async def _expire_pending_virtual_order(
         self,
         order_id: str,
@@ -2812,26 +3010,40 @@ class LiveEngine:
         status_text: str,
         elapsed_s: float,
     ) -> bool:
-        # cancel_order acknowledges a request; only a terminal query releases funds.
+        if not self.broker or status_text in TERMINAL or status_text in {"canceling", "settlement_pending"}:
+            return False
         now = datetime.now()
         if pending.last_cancel_at and (now - pending.last_cancel_at).total_seconds() < 30:
             return False
+        if not self._set_cancel_request_state(pending.order, "requested"):
+            return False
         pending.last_cancel_at = now
-        if self.broker:
-            try:
-                await self.broker.cancel_order(order_id)
-                snapshot = await self.broker.get_order_status(order_id) or {}
-                if self._status_to_text(snapshot.get("status")) in TERMINAL:
-                    self._apply_virtual_order_fill(pending.order, pending.plan, snapshot)
-                    row = self._execution.orders.get(str(pending.order.order_id))
-                    if row is None or row["terminal"]:
-                        pending.order.status = snapshot["status"]
-                        self._pending_virtual_orders.pop(order_id, None)
-                        return True
-            except Exception as exc:
-                log.warning("超时订单撤单/查单尚未确认: order_id=%s, err=%s", order_id, exc)
-        log.warning("订单超时但未确认终态，继续保留预算: order_id=%s, stock=%s, status=%s, elapsed=%.1fs",
-                    order_id, pending.plan.security, status_text or "unknown", elapsed_s)
+        try:
+            accepted = await self.broker.cancel_order(order_id)
+        except Exception as exc:
+            log.warning("超时订单撤单结果未知，保留预算并继续查单: order_id=%s, err=%s", order_id, exc)
+            return False
+
+        try:
+            snapshot = await self.broker.get_order_status(order_id) or {}
+        except Exception as exc:
+            log.warning("撤单后查单失败: order_id=%s, err=%s", order_id, exc)
+            snapshot = {}
+        broker_status = self._status_to_text(snapshot.get("status"))
+        if broker_status in TERMINAL:
+            self._apply_virtual_order_fill(pending.order, pending.plan, snapshot)
+            row = self._execution.orders.get(str(pending.order.order_id))
+            if row is None or row["terminal"]:
+                pending.order.status = snapshot["status"]
+                self._pending_virtual_orders.pop(order_id, None)
+                return True
+        elif broker_status == OrderStatus.canceling.value:
+            self._set_cancel_request_state(pending.order, broker_status)
+        elif accepted is False and self._set_cancel_request_state(pending.order, None):
+            log.warning("超时订单撤单未获受理，保留预算等待重试: order_id=%s", order_id)
+            return False
+        log.info("超时订单已请求撤单，继续查询成交和终态: order_id=%s, stock=%s, status=%s, elapsed=%.1fs",
+                 order_id, pending.plan.security, broker_status or status_text or "unknown", elapsed_s)
         return False
 
     async def _risk_step(self) -> None:
@@ -4029,7 +4241,10 @@ class LiveEngine:
             return
         if snapshot:
             self._apply_account_snapshot(snapshot, reconcile_cash=reconcile_cash)
-            self._last_account_refresh = now
+            self._last_account_refresh = datetime.now()
+            # 多子账户仅观察资金的快照，仍需由策略的下一次读取触发完整对账。
+            if reconcile_cash or len(self._portfolio.subportfolios) == 1:
+                self.portfolio_proxy._last_refresh = self._last_account_refresh
 
     def _subportfolio_cash_sync_ratios(self, target: Portfolio) -> Dict[int, float]:
         ratios_option = get_settings().options.get("subportfolio_external_cash_sync_ratios")
@@ -4248,7 +4463,7 @@ class LiveEngine:
                 if locked is not None:
                     sp.locked_cash = float(locked)
                 if has_positions:
-                    sp.positions = dict(target.positions)
+                    sp.positions = SecurityPositionMap(target.positions)
                 cash_reconciled = False
             else:
                 if has_positions:
@@ -4508,7 +4723,7 @@ class LivePortfolioProxy:
             return
         engine = object.__getattribute__(self, "_engine")
         engine.refresh_account_snapshot(force=True)
-        object.__setattr__(self, "_last_refresh", now)
+        object.__setattr__(self, "_last_refresh", datetime.now())
 
     @property
     def available_cash(self) -> float:

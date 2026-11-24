@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from tornado.httputil import HTTPHeaders
 
 
@@ -585,6 +586,17 @@ def test_big_qmt_helper_merges_order_and_trade_sources(monkeypatch):
     assert [item["order_id"] for item in orders] == ["order-qmt", "order-manual"]
     assert [item["trade_id"] for item in trades] == ["trade-qmt", "trade-manual"]
     assert orders[1]["security"] == "600000.XSHG"
+
+
+def test_missing_account_order_query_does_not_report_an_empty_book(monkeypatch):
+    helper = _load_helper()
+    def unavailable(account_id, account_type, detail_type, *args):
+        if args:
+            return []
+        raise RuntimeError("disconnected")
+    monkeypatch.setattr(helper, "get_trade_detail_data", unavailable, raising=False)
+    with pytest.raises(RuntimeError, match="account-wide order query failed"):
+        helper._query_orders("demo", "stock")
 
 
 def test_big_qmt_helper_positions_fallback_to_uppercase_detail_type(monkeypatch):

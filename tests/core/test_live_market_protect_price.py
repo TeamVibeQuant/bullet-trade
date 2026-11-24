@@ -64,7 +64,22 @@ def _write_strategy(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_local_live_market_helpers_compute_directional_protect_prices(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("submit", "target", "side"),
+    [
+        (order, 100, "buy"),
+        (order, -100, "sell"),
+        (order_value, 1000, "buy"),
+        (order_value, -1000, "sell"),
+        (order_target, 800, "buy"),
+        (order_target, 400, "sell"),
+        (order_target_value, 8000, "buy"),
+        (order_target_value, 0, "sell"),
+    ],
+)
+async def test_local_live_market_helpers_compute_directional_protect_prices(
+    monkeypatch, tmp_path, submit, target, side
+):
     engine = LiveEngine(
         strategy_file=_write_strategy(tmp_path),
         broker_factory=_RecordingBroker,
@@ -85,9 +100,9 @@ async def test_local_live_market_helpers_compute_directional_protect_prices(monk
     engine.event_bus = EventBus(loop)
     engine.async_scheduler = AsyncScheduler()
     engine.broker = _RecordingBroker()
-    engine.context.portfolio.available_cash = 1_000_000
-    engine.context.portfolio.total_value = 1_000_000
-    engine.context.portfolio.positions["000001.XSHE"] = Position(
+    stock = engine._portfolio.subportfolios[0]
+    stock.available_cash = 1_000_000
+    stock.positions["000001.XSHE"] = Position(
         security="000001.XSHE",
         total_amount=600,
         closeable_amount=600,
@@ -95,6 +110,7 @@ async def test_local_live_market_helpers_compute_directional_protect_prices(monk
         price=10.0,
         value=6000.0,
     )
+    engine._portfolio.update_value()
     engine._risk = None
 
     class Snap:
@@ -109,41 +125,18 @@ async def test_local_live_market_helpers_compute_directional_protect_prices(monk
     )
 
     clear_order_queue()
-    set_current_engine(engine)
-    try:
-        order("000001.XSHE", 100)
-        order("000001.XSHE", -100)
-        order_value("000001.XSHE", 1000)
-        order_value("000001.XSHE", -1000)
-        order_target("000001.XSHE", 800)
-        order_target("000001.XSHE", 400)
-        order_target_value("000001.XSHE", 8000)
-        order_target_value("000001.XSHE", 0)
-        await engine._process_orders(engine.context.current_dt)
-    finally:
-        set_current_engine(None)
-        clear_order_queue()
+    submit("000001.XSHE", target, wait_timeout=0)
+    await engine._process_orders(engine.context.current_dt)
 
-    buy_price = pricing.compute_market_protect_price(
-        "000001.XSHE", 10.0, 10.8, 9.2, 0.015, True
+    is_buy = side == "buy"
+    expected_price = pricing.compute_market_protect_price(
+        "000001.XSHE", 10.0, 10.8, 9.2, 0.015 if is_buy else -0.015, is_buy
     )
-    sell_price = pricing.compute_market_protect_price(
-        "000001.XSHE", 10.0, 10.8, 9.2, -0.015, False
-    )
-    assert len(engine.broker.orders) == 8
-    for _, _, price, side, market in engine.broker.orders:
-        assert market is True
-        assert price == pytest.approx(buy_price if side == "buy" else sell_price)
-    assert [row[3] for row in engine.broker.orders] == [
-        "buy",
-        "sell",
-        "buy",
-        "sell",
-        "buy",
-        "sell",
-        "buy",
-        "sell",
-    ]
+    assert len(engine.broker.orders) == 1
+    _, _, price, submitted_side, market = engine.broker.orders[0]
+    assert submitted_side == side
+    assert market is True
+    assert price == pytest.approx(expected_price)
 
 
 @pytest.mark.asyncio

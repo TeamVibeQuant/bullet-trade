@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, Optional
 
 
-TERMINAL = {"filled", "held", "rejected", "cancelled", "canceled", "partly_canceled"}
+TERMINAL = {"filled", "held", "rejected", "cancelled", "canceled", "partly_canceled", "reconciled"}
 
 
 def number(value, default=0.0):
