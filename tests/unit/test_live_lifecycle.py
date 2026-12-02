@@ -458,3 +458,31 @@ def test_remote_positions_failure_is_not_reported_as_empty_holdings(positions_fa
             broker.sync_account()
     else:
         assert broker.sync_account() == {"available_cash": 0.0, "total_value": 0.0, "positions": []}
+
+
+def test_remote_account_keeps_positions_from_the_same_snapshot():
+    broker = RemoteQmtBroker.__new__(RemoteQmtBroker)
+    broker.account_key, broker.sub_account_id = "offline", None
+    account = {"available_cash": 9000, "total_value": 10000,
+               "positions": [{"security": "000001.XSHE", "amount": 100, "market_value": 1000}]}
+
+    def request(action, payload):
+        assert action == "broker.account"
+        return {"value": account}
+
+    broker._connection = SimpleNamespace(request=request)
+    assert broker.sync_account() == account
+
+
+def test_qmt_account_snapshot_reports_frozen_cash(monkeypatch):
+    from bullet_trade.broker.qmt import QmtBroker
+
+    broker = QmtBroker.__new__(QmtBroker)
+    broker.account_id, broker.account_type, broker._xt_account = "offline", "stock", object()
+    broker._xt_trader = SimpleNamespace(
+        query_stock_asset=lambda account: SimpleNamespace(cash=8000, frozen_cash=2000, total_asset=10000),
+        query_stock_positions=lambda account: [],
+    )
+    monkeypatch.setitem(sys.modules, "xtquant", SimpleNamespace(xtdata=SimpleNamespace()))
+    result = broker._build_account_snapshot()
+    assert (result["available_cash"], result["frozen_cash"], result["total_value"]) == (8000, 2000, 10000)

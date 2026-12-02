@@ -1436,6 +1436,12 @@ class QmtBroker(BrokerBase):
         except Exception:
             asset = None
         if asset is not None:
+            frozen_cash = getattr(asset, "frozen_cash", None)
+            if frozen_cash is not None:
+                snapshot["frozen_cash"] = float(frozen_cash)
+            asset_market_value = getattr(asset, "market_value", None)
+            if asset_market_value is not None:
+                snapshot["market_value"] = float(asset_market_value)
             # 可能存在的字段别名：cash/available/available_cash/enable_balance/avail_fund
             for name in (
                 "cash",
@@ -1544,7 +1550,7 @@ class QmtBroker(BrokerBase):
         try:
             if (total_val is None or float(total_val or 0) <= 0) and positions:
                 pos_mv = sum(float(p.get("market_value") or 0.0) for p in positions)
-                total_val = (float(cash_val or 0.0)) + pos_mv
+                total_val = float(cash_val or 0.0) + snapshot.get("frozen_cash", 0.0) + pos_mv
         except Exception:
             pass
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from .live_execution import number
+from .live_execution import number, position_totals
 from .models import security_code_aliases
 
 
@@ -76,25 +76,6 @@ def cumulative_trade_fill(trades):
             raise ValueError("同一成交编号的回报不一致")
     quantity, value, commission, tax = map(sum, zip(*executions.values()))
     return {"filled": quantity, "price": value / quantity, "commission": commission, "tax": tax}
-
-
-def position_totals(account):
-    """Validate the broker snapshot before treating an absent position as zero."""
-    if not isinstance(account, dict) or number(account.get("available_cash"), -1) < 0:
-        raise ValueError("券商资金快照不完整")
-    positions = account.get("positions")
-    if not isinstance(positions, list) or (not positions and number(account.get("market_value")) > 0):
-        raise ValueError("券商持仓快照不完整")
-    amounts = {}
-    for position in positions:
-        if not isinstance(position, dict):
-            raise ValueError("券商持仓行格式无效")
-        security = position.get("security")
-        amount = number(position.get("amount", position.get("total_amount")), -1)
-        if not security or amount < 0 or not float(amount).is_integer():
-            raise ValueError("券商持仓缺少证券或有效数量")
-        amounts[security] = amounts.get(security, 0) + int(amount)
-    return amounts
 
 
 def has_unresolved_freeze(account, row, today):

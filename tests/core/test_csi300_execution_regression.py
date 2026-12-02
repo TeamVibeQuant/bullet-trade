@@ -395,6 +395,80 @@ def test_nov18_reconciliation_releases_exactly_one_replacement_buy(strategy, rot
     assert ns["g"].csi300_buy_retry is None
 
 
+@pytest.mark.parametrize("legacy_restart", [False, True], ids=["live", "v1-checkpoint"])
+def test_nov30_late_cash_debit_reconciles_and_releases_both_buys(strategy, rotation, tmp_path, legacy_restart):
+    from bullet_trade.core.live_engine import LiveEngine, _ResolvedOrder
+
+    instance, ns, _, _ = strategy
+    context, portfolio, buys = rotation
+    context.current_dt = datetime(2026, 11, 30, 9, 34)
+    portfolio.available_cash = 1_806_075.43
+    opening = {"002938.XSHE": 75800, "600362.XSHG": 73700, "600183.XSHG": 34900,
+               "688521.XSHG": 24388, "000977.XSHE": 54000, "002837.XSHE": 70000, "000988.XSHE": 38100}
+    portfolio.positions.clear()
+    for code, qty in opening.items():
+        portfolio.positions[code] = Position(security=code, total_amount=qty, closeable_amount=qty)
+    portfolio.update_value()
+    engine = LiveEngine(tmp_path / "offline.py", now_provider=lambda: context.current_dt,
+                        live_config={"runtime_dir": str(tmp_path)})
+    engine._portfolio.subportfolios = context.subportfolios
+    context.portfolio = engine.portfolio_proxy
+    del instance._execution_budget
+    targets = ["300408.XSHE", "301308.XSHE"]
+    ns["g"].csi300_sell_plan = {"date": context.current_dt.date(),
+                                "pairs": dict(zip(["002938.XSHE", "600362.XSHG"], targets))}
+    instance._get_today_ranking = lambda ctx: [(targets[0], 1), (targets[1], .9)]
+
+    def report(code, qty, amount, buy):
+        price = amount / qty
+        order = Order(order_id=code, security=code, amount=qty, is_buy=buy, pindex=1)
+        plan = _ResolvedOrder(code, qty, buy, price, price, 1, 0, False)
+        engine._apply_virtual_order_fill(order, plan, {"status": "filled", "filled": qty, "price": price})
+
+    def position_rows():
+        return [{"security": code, "amount": pos.total_amount, "market_value": pos.value}
+                for code, pos in portfolio.positions.items()]
+
+    report("002938.XSHE", 75800, 3_841_798.00, False)
+    report("600362.XSHG", 73700, 2_180_781.00, False)
+    assert portfolio.available_cash == pytest.approx(7_828_654.43)
+    engine._apply_account_snapshot({"available_cash": portfolio.available_cash, "positions": position_rows()})
+    assert engine.get_execution_budget(1)["cash_ready"]
+
+    context.current_dt = context.current_dt.replace(minute=35)
+    report("600183.XSHG", 2200, 156_618.00, True)
+    report("688521.XSHG", 2988, 285_503.40, True)
+    report("000977.XSHE", 900, 43_362.00, True)
+    report("002837.XSHE", 1700, 61_965.00, True)
+    assert portfolio.available_cash == pytest.approx(7_281_206.03)
+    cash = 7_276_618.90
+    rows = position_rows()
+    # Only the aggregate intraday valuation is evidenced in the incident log.
+    for row in rows:
+        row["market_value"] = 13_095_078.88 / len(rows)
+    current = {"available_cash": cash, "total_value": 19_941_837.42, "positions": rows}
+    if legacy_restart:
+        state = engine._execution.export()
+        state.pop("fee_day")
+        state.pop("fee_positions")
+        state.update(block_reason="cash_nav_mismatch", fee_allowance=1662.3452, observed_broker_cash=cash)
+        engine._restore_execution_state(state)
+
+    engine._apply_account_snapshot(current)
+    assert portfolio.available_cash == pytest.approx(cash)
+    assert engine.get_execution_budget(1)["available_cash"] == pytest.approx(cash)
+    assert engine.get_execution_budget(1)["cash_ready"]
+    engine._apply_account_snapshot(current)
+    assert portfolio.available_cash == pytest.approx(cash)
+    context.current_dt = context.current_dt.replace(minute=36)
+    ns["csi300_phase_buy"](context)
+    for _ in range(5):
+        context.current_dt += timedelta(minutes=2)
+        ns["csi300_retry_phase_buy"](context)
+    assert [code for code, _ in buys] == targets
+    assert len(portfolio.positions) == 7
+
+
 @pytest.mark.parametrize("elapsed", [timedelta(minutes=10), timedelta(days=1)])
 def test_persistent_block_expires_without_extending_window(strategy, rotation, elapsed):
     _, ns, state, _ = strategy

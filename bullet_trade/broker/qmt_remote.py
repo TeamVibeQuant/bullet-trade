@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 from .base import BrokerBase
 from ..remote import RemoteQmtConnection
 from ..core.globals import log
+from ..core.live_execution import position_totals
 
 
 DEFAULT_REMOTE_RPC_TIMEOUT_SECONDS = 60.0
@@ -274,8 +275,15 @@ class RemoteQmtBroker(BrokerBase):
     def sync_account(self) -> Dict[str, Any]:
         """同步账户快照，兼容 LiveEngine 需要的现金+持仓联合视图。"""
         payload = dict(self.get_account_info() or {})
-        # 查询失败不能伪装成空仓，否则保存时会删除已有的虚拟持仓。
+        # 完整的联合快照保留同次查询的持仓。部分网关的账户接口仅提供资金或空列表。
+        if payload.get("positions"):
+            try:
+                position_totals(payload)
+                return payload
+            except ValueError:
+                pass
         payload["positions"] = self.get_positions()
+        position_totals(payload)
         return payload
 
     def _place_order(

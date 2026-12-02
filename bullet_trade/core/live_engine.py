@@ -17,6 +17,7 @@ import time
 import threading
 from dataclasses import asdict, dataclass
 from functools import wraps
+from itertools import count
 from datetime import datetime, timedelta, time as Time, date
 import importlib
 import hashlib
@@ -44,7 +45,7 @@ from .globals import g, log
 from .models import (
     Context, Portfolio, Position, Order, Trade, OrderStyle, OrderStatus, SecurityPositionMap, security_code_aliases,
 )
-from .live_execution import ExecutionLedger, TERMINAL, number
+from .live_execution import ExecutionLedger, TERMINAL, frozen_cash_amount, number
 from .live_order_recovery import (
     broker_id, cumulative_trade_fill, has_unresolved_freeze, matching_records, position_totals,
 )
@@ -285,6 +286,8 @@ class LiveEngine:
         self._broker_reconnect_lock: Optional[asyncio.Lock] = None
         self._last_broker_reconnect_at: Optional[datetime] = None
         self._last_account_refresh: Optional[datetime] = None
+        self._account_query_ids = count(1)
+        self._last_applied_account_query = 0
         self._orders: Dict[str, Order] = {}
         self._trades: Dict[str, Trade] = {}
         self._broker_order_index: Dict[str, str] = {}
@@ -301,7 +304,6 @@ class LiveEngine:
         self._shutdown_started: bool = False
         self._pending_virtual_orders: Dict[str, _PendingVirtualOrder] = {}
         self._active_order_submissions: int = 0
-        self._suppress_cash_reconcile_until: Optional[datetime] = None
         self._suppress_position_sync_until: Optional[datetime] = None
         self._execution = ExecutionLedger()
         self._execution_lock = threading.RLock()
@@ -872,7 +874,7 @@ class LiveEngine:
                     if len(self._portfolio_backing().subportfolios) > 1:
                         with self._execution_lock:
                             row = self._execution.reserve(str(order.order_id), asdict(plan),
-                                                          datetime.now().isoformat(), cash_price=price_arg)
+                                                          self._now().isoformat(), cash_price=price_arg)
                             row["remark"] = remark
                         save_g()
                     if plan.is_buy:
@@ -953,7 +955,6 @@ class LiveEngine:
                     applied_virtual_fill = self._apply_virtual_order_fill(order, plan, status_dict)
                     if applied_virtual_fill:
                         subportfolio_dirty = True
-                        self._suppress_cash_reconcile_until = datetime.now() + timedelta(seconds=30)
                         self._suppress_position_sync_until = datetime.now() + timedelta(seconds=30)
                     status_text = self._status_to_text(
                         (status_dict or {}).get("status", getattr(order, "status", ""))
@@ -1025,7 +1026,7 @@ class LiveEngine:
                 log.debug(f"订单执行后同步成交快照失败: {exc}")
             self._trace_submitted_buys("post_broker_sync", submitted_buys, order_snapshots, trade_snapshots)
             try:
-                self.refresh_account_snapshot(force=True, reconcile_cash=False)
+                self.refresh_account_snapshot(force=True)
             except Exception as exc:
                 log.debug(f"订单执行后刷新账户快照失败: {exc}")
             self._trace_submitted_buys("post_account_refresh", submitted_buys, order_snapshots, trade_snapshots)
@@ -2034,7 +2035,15 @@ class LiveEngine:
     def _restore_execution_state(self, state: Optional[Dict[str, Any]]) -> None:
         if not state:
             return
-        self._execution.restore(state)
+        subs = self._portfolio_backing().subportfolios.values()
+        quantities = SecurityPositionMap()
+        for sp in subs:
+            for security, position in sp.positions.items():
+                quantities[security] = quantities.get(security, 0) + position.total_amount
+        self._execution.restore(
+            state, trading_day=self._now().date().isoformat(),
+            virtual_cash=sum(sp.available_cash for sp in subs), positions=quantities,
+        )
         for key, row in self._execution.orders.items():
             if row["terminal"]:
                 continue
@@ -2269,7 +2278,8 @@ class LiveEngine:
             sp = self._get_subportfolio(plan.pindex)
             if sp is None:
                 raise RuntimeError("Missing subportfolio for execution: %s" % plan.pindex)
-            row = self._execution.reserve(key, asdict(plan), datetime.now().isoformat())
+            fill_time = self._now()
+            row = self._execution.reserve(key, asdict(plan), fill_time.isoformat())
             snapshot = dict(status_snapshot or {})
             snapshot.setdefault("status", self._status_to_text(order.status))
             cancel_info = str((snapshot.get("raw") or {}).get("m_strCancelInfo", ""))
@@ -2305,10 +2315,10 @@ class LiveEngine:
             if self._execution.broker_cash is not None:
                 self._execution.broker_cash = max(0.0, self._execution.broker_cash + min(0.0, cash_change))
             backing = self._portfolio_backing()
-            self._execution.expected_positions[plan.security] = sum(
+            position_amount = sum(
                 int(getattr(s.positions.get(plan.security), "total_amount", 0) or 0)
                 for s in backing.subportfolios.values())
-            self._execution.last_fill_at = datetime.now().isoformat()
+            self._execution.record_fill_position(row, position_amount, value, fees, fill_time)
             backing.update_value()
             log.info("虚拟子账户[%s]增量成交: %s %s %d股, 成交额=%.2f, 累计=%d/%d",
                      plan.pindex, "买入" if plan.is_buy else "卖出", plan.security,
@@ -2647,6 +2657,7 @@ class LiveEngine:
         if not self.broker or not self.broker.supports_account_sync():
             return
         assert self._loop is not None
+        query_id = next(self._account_query_ids)
         try:
             snapshot = await self._run_blocking(self.broker.sync_account)
         except Exception as exc:
@@ -2655,11 +2666,10 @@ class LiveEngine:
             return
         if snapshot:
             try:
-                self._apply_account_snapshot(snapshot)
+                if self._apply_account_snapshot(snapshot, query_id=query_id):
+                    self._last_account_refresh = datetime.now()
             except Exception as exc:
                 log.warning(f"账户同步数据解析失败: {exc}")
-            else:
-                self._last_account_refresh = datetime.now()
 
     async def _order_sync_step(self, *, on_startup: bool = False) -> None:
         if not self.broker or not self.broker.supports_orders_sync():
@@ -2771,7 +2781,6 @@ class LiveEngine:
             log_waiting = self._should_log_pending_order_waiting(pending, now)
             if self._apply_virtual_order_fill(order, plan, fill_snapshot, log_waiting=log_waiting):
                 dirty = True
-                self._suppress_cash_reconcile_until = datetime.now() + timedelta(seconds=30)
                 self._suppress_position_sync_until = datetime.now() + timedelta(seconds=30)
             if pending.restored and previous_status != row.get("status"):
                 dirty = True
@@ -2794,13 +2803,9 @@ class LiveEngine:
         if missing:
             dirty = await self._reconcile_missing_orders(missing, now) or dirty
 
-        if stale_removed:
-            try:
-                self.refresh_account_snapshot(force=True, reconcile_cash=False)
-            except Exception as exc:
-                log.debug(f"清理超时待确认订单后刷新账户快照失败: {exc}")
-
         if dirty or stale_removed:
+            if not recovering and not self._pending_virtual_orders:
+                self.refresh_account_snapshot(force=True)
             try:
                 if recovering:
                     save_subportfolios(refresh_from_broker=False)
@@ -2847,6 +2852,7 @@ class LiveEngine:
                 not isinstance(t, dict) or not (broker_id(t) or t.get("order_remark")) for t in trades
             ):
                 raise ValueError("券商成交明细不完整")
+            query_id = next(self._account_query_ids)
             account = await self._run_blocking(self.broker.sync_account)
             quantities = position_totals(account)
         except Exception as exc:
@@ -2857,6 +2863,8 @@ class LiveEngine:
         dirty = False
         removed = False
         with self._execution_lock:
+            if query_id < self._last_applied_account_query:
+                return False
             for oid, pending in missing.items():
                 if self._pending_virtual_orders.get(oid) is not pending:
                     continue
@@ -2883,7 +2891,7 @@ class LiveEngine:
                         continue
                 if not row["terminal"]:
                     symbols = security_code_aliases(row["security"])
-                    broker_qty = sum(quantities.get(s, 0) for s in symbols)
+                    broker_qty = quantities.get(row["security"], 0)
                     local_qty = sum(
                         pos.total_amount for sp in self._portfolio_backing().subportfolios.values()
                         for s, pos in sp.positions.items() if s in symbols
@@ -2910,7 +2918,7 @@ class LiveEngine:
         if removed:
             # Account reconciliation may save the portfolio. Release the ledger lock
             # before taking the runtime save lock, as in the regular account sync.
-            self._apply_account_snapshot(account)
+            self._apply_account_snapshot(account, query_id=query_id)
         return dirty or removed
 
     def _coerce_pending_virtual_order(
@@ -3110,6 +3118,7 @@ class LiveEngine:
                     log.debug(f"券商重连前清理失败: {exc}")
 
                 await self._run_blocking(self.broker.connect)
+                query_id = next(self._account_query_ids)
                 summary = self._safe_account_info()
                 positions = summary.get('positions') or []
                 log.info(
@@ -3120,8 +3129,7 @@ class LiveEngine:
                     summary.get('total_value'),
                     len(positions),
                 )
-                if summary:
-                    self._apply_account_snapshot(summary)
+                if summary and self._apply_account_snapshot(summary, query_id=query_id):
                     self._last_account_refresh = datetime.now()
                 self._sync_provider_subscription(initial=True)
                 return True
@@ -3566,6 +3574,7 @@ class LiveEngine:
 
         backing = self._portfolio
         snapshot = None
+        query_id = next(self._account_query_ids)
         if self.broker and self.broker.supports_account_sync():
             if self._broker_is_connected() is False:
                 log.debug("券商连接不可用，保留上次子账户快照")
@@ -3579,27 +3588,26 @@ class LiveEngine:
                 log.warning("保存前券商账户快照为空，保留上次子账户快照")
                 return "skip_save"
 
-        recovered = self._recover_missing_subportfolio_positions(backing, snapshot)
-        synced_positions = self._sync_subportfolio_positions_from_broker_snapshot(
-            backing,
-            snapshot=snapshot,
-            force_log=force_log,
-            log_broker_only_recovery=True,
-        )
-        refreshed = self._refresh_subportfolio_prices(backing, snapshot=snapshot, force_log=force_log)
-        cash_reconciled = self._reconcile_subportfolio_cash(
-            backing,
-            self._to_float((snapshot or {}).get("available_cash"), default=None) if snapshot else None,
-            snapshot=snapshot,
-        )
-        if recovered or synced_positions or refreshed or cash_reconciled:
-            backing.update_value()
-        return recovered or synced_positions or refreshed or cash_reconciled
+        with self._execution_lock:
+            if snapshot and not self._accept_account_query(query_id):
+                return False
+            recovered = self._recover_missing_subportfolio_positions(backing, snapshot)
+            synced_positions = self._sync_subportfolio_positions_from_broker_snapshot(
+                backing, snapshot=snapshot, force_log=force_log, log_broker_only_recovery=True,
+            )
+            refreshed = self._refresh_subportfolio_prices(backing, snapshot=snapshot, force_log=force_log)
+            cash_reconciled = self._reconcile_subportfolio_cash(
+                backing, self._to_float((snapshot or {}).get("available_cash"), default=None), snapshot=snapshot,
+            )
+            if recovered or synced_positions or refreshed or cash_reconciled:
+                backing.update_value()
+            return recovered or synced_positions or refreshed or cash_reconciled
 
     def _init_broker(self) -> None:
         self._ensure_broker_created()
         assert self.broker is not None
         self.broker.connect()
+        query_id = next(self._account_query_ids)
         summary = self._safe_account_info()
         if self.broker.supports_account_sync() and not summary:
             raise RuntimeError("券商首次账户同步失败，停止初始化")
@@ -3615,7 +3623,7 @@ class LiveEngine:
         )
         self._log_account_positions(summary)
         if summary:
-            self._apply_account_snapshot(summary)
+            self._apply_account_snapshot(summary, query_id=query_id)
 
     def _ensure_broker_created(self) -> None:
         if self.broker is None:
@@ -4234,13 +4242,13 @@ class LiveEngine:
         now = datetime.now()
         if not force and self._last_account_refresh and (now - self._last_account_refresh).total_seconds() < 1:
             return
+        query_id = next(self._account_query_ids)
         try:
             snapshot = self.broker.sync_account()
         except Exception as exc:
             log.debug(f"即时账户刷新失败: {exc}")
             return
-        if snapshot:
-            self._apply_account_snapshot(snapshot, reconcile_cash=reconcile_cash)
+        if snapshot and self._apply_account_snapshot(snapshot, reconcile_cash=reconcile_cash, query_id=query_id):
             self._last_account_refresh = datetime.now()
             # 多子账户仅观察资金的快照，仍需由策略的下一次读取触发完整对账。
             if reconcile_cash or len(self._portfolio.subportfolios) == 1:
@@ -4288,9 +4296,6 @@ class LiveEngine:
             self._execution.observed_broker_cash = number(real_cash)
         if real_cash is None:
             return False
-        if self._suppress_cash_reconcile_until and datetime.now() < self._suppress_cash_reconcile_until:
-            log.debug("刚完成虚拟成交更新，跳过本轮多子账户现金对账")
-            return False
         if self._active_order_submissions > 0:
             log.debug("存在正在等待回报的券商订单，跳过本轮多子账户现金对账")
             return False
@@ -4304,18 +4309,18 @@ class LiveEngine:
         virtual_cash = sum(float(getattr(sp, "available_cash", 0.0) or 0.0) for sp in subs.values())
         if snapshot is not None:
             # Do not turn pre-fill cash into a fictitious external deposit.
-            if not self._execution.check_cash(snapshot, virtual_cash):
+            if not self._execution.check_cash(snapshot, virtual_cash, trading_day=self._now().date().isoformat()):
                 signature = (self._execution.block_reason, round(float(real_cash), 2), round(virtual_cash, 2))
                 if signature != self._last_cash_guard_log:
                     self._last_cash_guard_log = signature
                     log.warning("资金快照待核对，保留本地账本: reason=%s, broker_cash=%.2f, virtual_cash=%.2f, "
-                                "delta=%.2f, pending=%d, last_fill=%s, broker_total=%s",
+                                "delta=%.2f, pending=%d, last_fill=%s, broker_total=%s, 剩余费用核对上限=%.2f",
                                 self._execution.block_reason, real_cash, virtual_cash,
                                 float(real_cash) - virtual_cash, len(self._execution.pending()),
-                                self._execution.last_fill_at, snapshot.get("total_value"))
+                                self._execution.last_fill_at, snapshot.get("total_value"), self._execution.fee_allowance)
                 return False
             self._last_cash_guard_log = None
-            frozen = number(snapshot.get("locked_cash", snapshot.get("frozen_cash")))
+            frozen = frozen_cash_amount(snapshot)
             # External/manual open orders are a physical buying-power cap, not a
             # withdrawal from the virtual ledger. Their frozen balance still exists.
             real_cash = float(real_cash) + frozen
@@ -4323,7 +4328,10 @@ class LiveEngine:
             return False
         cash_delta = float(real_cash) - virtual_cash
         threshold = float(get_settings().options.get("subportfolio_external_cash_sync_threshold", 1.0) or 0.0)
-        if abs(cash_delta) < threshold:
+        if snapshot is not None and 0 < -cash_delta <= self._execution.fee_allowance:
+            # Broker settlement is denominated in cents; the external-transfer threshold can be larger.
+            threshold = min(threshold, 0.005)
+        if abs(cash_delta) < max(0.005, threshold):
             return False
 
         ratios = self._subportfolio_cash_sync_ratios(target)
@@ -4376,13 +4384,38 @@ class LiveEngine:
             )
         else:
             log.info(
-                "检测到券商账户现金减少 %.2f，已按子账户比例扣减: %s",
-                withdraw,
+                "检测到券商账户现金减少 %.2f，本地现金从 %.2f 对齐到 %.2f，已按子账户比例扣减: %s",
+                withdraw, virtual_cash, real_cash,
                 {idx: round(ratio, 4) for idx, ratio in ratios.items()},
             )
+        # Only consume the allowance for money actually debited from the subportfolios.
+        self._execution.fee_allowance = max(0.0, self._execution.fee_allowance - (withdraw - remaining))
         return True
 
-    def _apply_account_snapshot(self, snapshot: Dict[str, Any], reconcile_cash: bool = True) -> None:
+    def _accept_account_query(self, query_id: int) -> bool:
+        # Call under the execution lock. A slower, earlier RPC cannot roll back the latest broker balance.
+        if query_id <= self._last_applied_account_query:
+            return False
+        self._last_applied_account_query = query_id
+        return True
+
+    def _apply_account_snapshot(self, snapshot: Dict[str, Any], reconcile_cash: bool = True, *, query_id=None) -> bool:
+        with self._execution_lock:
+            if query_id is None:
+                query_id = next(self._account_query_ids)
+            if not self._accept_account_query(query_id):
+                return False
+            cash_reconciled = self._merge_account_snapshot(snapshot, reconcile_cash)
+            if cash_reconciled is None:
+                return False
+        if cash_reconciled:
+            try:
+                save_g()
+            except Exception as exc:
+                log.debug(f"同步券商现金到子账户后保存运行态失败: {exc}")
+        return True
+
+    def _merge_account_snapshot(self, snapshot: Dict[str, Any], reconcile_cash: bool) -> Optional[bool]:
         try:
             target = self.portfolio_proxy.backing if isinstance(self.context.portfolio, LivePortfolioProxy) else self.context.portfolio
             cash = snapshot.get('available_cash')
@@ -4485,14 +4518,10 @@ class LiveEngine:
                     )
 
             target.update_value()
-            if cash_reconciled:
-                try:
-                    save_g()
-                except Exception as exc:
-                    log.debug(f"同步券商现金到子账户后保存运行态失败: {exc}")
+            return cash_reconciled
         except Exception as exc:
             log.debug(f"应用账户快照失败: {exc}")
-            return
+            return None
 
     def _safe_account_info(self) -> Dict[str, Any]:
         if not self.broker:

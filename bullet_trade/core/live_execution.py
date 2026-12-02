@@ -8,7 +8,10 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import asdict, dataclass, field, fields
+from datetime import date
 from typing import Any, Dict, Optional
+
+from .models import SecurityPositionMap
 
 
 TERMINAL = {"filled", "held", "rejected", "cancelled", "canceled", "partly_canceled", "reconciled"}
@@ -22,10 +25,36 @@ def number(value, default=0.0):
         return default
 
 
+def frozen_cash_amount(account):
+    locked = account.get("locked_cash")
+    if locked is None:
+        locked = account.get("frozen_cash")
+    return 0.0 if locked is None else number(locked, None)
+
+
+def position_totals(account):
+    """Validate the broker snapshot before treating an absent position as zero."""
+    if not isinstance(account, dict) or number(account.get("available_cash"), -1) < 0:
+        raise ValueError("券商资金快照不完整")
+    positions = account.get("positions")
+    if not isinstance(positions, list) or (not positions and number(account.get("market_value")) > 0):
+        raise ValueError("券商持仓快照不完整")
+    amounts = SecurityPositionMap()
+    for position in positions:
+        if not isinstance(position, dict):
+            raise ValueError("券商持仓行格式无效")
+        security = position.get("security")
+        amount = number(position.get("amount", position.get("total_amount")), -1)
+        if not security or amount < 0 or not float(amount).is_integer():
+            raise ValueError("券商持仓缺少证券或有效数量")
+        amounts[security] = amounts.get(security, 0) + int(amount)
+    return amounts
+
+
 @dataclass
 class ExecutionLedger:
     orders: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    expected_positions: Dict[str, int] = field(default_factory=dict)
+    expected_positions: Dict[str, int] = field(default_factory=SecurityPositionMap)
     cash_pending: bool = False
     last_fill_at: Optional[str] = None
     broker_cash: Optional[float] = None
@@ -33,6 +62,8 @@ class ExecutionLedger:
     rejection_cash_limit: Optional[float] = None
     block_reason: str = ""
     fee_allowance: float = 0.0
+    fee_day: Optional[str] = None
+    fee_positions: Dict[str, int] = field(default_factory=SecurityPositionMap)
 
     def reserve(self, key, plan, created_at, *, cash_price=None):
         if key in self.orders:
@@ -113,16 +144,38 @@ class ExecutionLedger:
             row["status"] = "settlement_pending"
         if delta or fees_delta:
             self.cash_pending = True
-            self.fee_allowance += value_delta * 0.003 + 5.0
         return delta, value_delta, fees_delta
 
-    def check_cash(self, snapshot, virtual_cash):
+    @staticmethod
+    def _unreported_fee_limit(value, fees):
+        return max(0.0, value * 0.003 + 5.0 - fees) if value > 0 else 0.0
+
+    def _set_fee_day(self, day):
+        if self.fee_day != day:
+            self.fee_day = day
+            self.fee_allowance = 0.0
+            self.fee_positions.clear()
+
+    def record_fill_position(self, row, position_amount, value_delta, fees_delta, now):
+        security = row["security"]
+        self.expected_positions[security] = position_amount
+        self.last_fill_at = now.isoformat()
+        self._set_fee_day(now.date().isoformat())
+        if row["created_at"][:10] == self.fee_day:
+            self.fee_positions[security] = position_amount
+            value, fees = row["applied_value"], row["applied_fees"]
+            old_limit = self._unreported_fee_limit(value - value_delta, fees - fees_delta)
+            new_limit = self._unreported_fee_limit(value, fees)
+            self.fee_allowance = max(0.0, self.fee_allowance + new_limit - old_limit)
+
+    def check_cash(self, snapshot, virtual_cash, *, trading_day=None):
         """Validate economics, not time since the last fill or number of polls.
 
         available_cash excludes broker freezes. With no local pending orders, the
         sum of available and frozen cash can be reconciled to the virtual ledger.
         Unexplained changes need a complete, internally consistent account view.
         """
+        self._set_fee_day(trading_day or date.today().isoformat())
         cash = number(snapshot.get("available_cash"), None)
         if cash is None or cash < 0:
             self.block_reason = "missing_cash"
@@ -134,29 +187,32 @@ class ExecutionLedger:
         if self.pending():
             self.block_reason = "pending_orders"
             return False
-        positions = snapshot.get("positions")
-        quantities = {}
+        try:
+            quantities = position_totals(snapshot)
+        except ValueError:
+            self.block_reason = "positions_before_fill" if self.cash_pending else "cash_nav_mismatch"
+            return False
         market_value = 0.0
-        if isinstance(positions, list):
-            for pos in positions:
-                security = pos.get("security")
-                amount = int(number(pos.get("amount", pos.get("total_amount"))))
-                quantities[security] = quantities.get(security, 0) + amount
-                value = number(pos.get("market_value", pos.get("value")))
-                if value <= 0:
-                    value = amount * number(pos.get("current_price", pos.get("price")))
-                market_value += value
+        for pos in snapshot["positions"]:
+            value = number(pos.get("market_value", pos.get("value")))
+            if value <= 0:
+                amount = number(pos.get("amount", pos.get("total_amount")))
+                value = amount * number(pos.get("current_price", pos.get("price")))
+            market_value += value
         if self.cash_pending and any(quantities.get(s, 0) != q for s, q in self.expected_positions.items()):
             self.block_reason = "positions_before_fill"
             return False
-        frozen = number(snapshot.get("locked_cash", snapshot.get("frozen_cash")))
+        frozen = frozen_cash_amount(snapshot)
+        if frozen is None or frozen < 0:
+            self.block_reason = "missing_cash"
+            return False
         delta = cash + frozen - virtual_cash
         total = number(snapshot.get("total_value"), None)
         tolerance = max(5.0, abs(total or 0) * 0.0001)
-        consistent = (isinstance(positions, list) and total is not None
-                      and abs(total - cash - frozen - market_value) <= tolerance)
-        # A small fee debit is allowed only after quantities have caught up.
-        fee_debit = self.cash_pending and -max(5.0, self.fee_allowance) <= delta <= 0
+        consistent = total is not None and abs(total - cash - frozen - market_value) <= tolerance
+        # The broker can publish gross sale proceeds before charging several orders' fees together.
+        fee_debit = (-self.fee_allowance <= delta < 0 and bool(self.fee_positions)
+                     and all(quantities.get(s, 0) == q for s, q in self.fee_positions.items()))
         if abs(delta) > 1.0 and not consistent and not fee_debit:
             self.block_reason = "cash_nav_mismatch"
             return False
@@ -164,14 +220,13 @@ class ExecutionLedger:
         self.broker_cash = cash
         self.rejection_cash_limit = None
         self.expected_positions.clear()
-        self.fee_allowance = 0.0
         self.block_reason = ""
         return True
 
     def export(self):
         return {"version": 1, **asdict(self)}
 
-    def restore(self, state):
+    def restore(self, state, *, trading_day=None, virtual_cash=None, positions=None):
         if not state:
             return
         if state.get("version") != 1:
@@ -179,3 +234,24 @@ class ExecutionLedger:
         for item in fields(self):
             if item.name in state:
                 setattr(self, item.name, copy.deepcopy(state[item.name]))
+        self.expected_positions = SecurityPositionMap(self.expected_positions)
+        self.fee_positions = SecurityPositionMap(self.fee_positions)
+        if "fee_day" not in state and trading_day is not None:
+            # Old checkpoints cleared the allowance on a gross-cash match. Recover only the
+            # already observed shortfall, bounded by this day's confirmed, unreported fees.
+            self.fee_day = trading_day
+            self.fee_positions.clear()
+            limit = 0.0
+            for row in self.orders.values():
+                if row["created_at"][:10] == trading_day and row["applied_amount"] > 0:
+                    limit += self._unreported_fee_limit(row["applied_value"], row["applied_fees"])
+                    if positions is not None:
+                        self.fee_positions[row["security"]] = positions.get(row["security"], 0)
+            same_day = (self.last_fill_at or "")[:10] == trading_day
+            allowance = number(state.get("fee_allowance")) if same_day else 0.0
+            if (same_day and self.block_reason == "cash_nav_mismatch" and self.cash_pending and not self.pending()
+                    and virtual_cash is not None and self.observed_broker_cash is not None):
+                shortfall = virtual_cash - self.observed_broker_cash
+                if 0 < shortfall <= limit:
+                    allowance = max(allowance, shortfall)
+            self.fee_allowance = min(limit, allowance)

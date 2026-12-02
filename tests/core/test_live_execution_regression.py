@@ -113,7 +113,6 @@ def test_nov05_old_cash_is_not_a_deposit_after_30_seconds(engine):
         obj, plan = make_order(engine, str(i), "new%d.XSHE" % i, 100, value / 100)
         engine._apply_virtual_order_fill(obj, plan, {"status": "filled", "filled": 100, "price": value / 100})
     assert sp.available_cash == pytest.approx(1_320_841.22)
-    engine._suppress_cash_reconcile_until = datetime.now() - timedelta(minutes=10)
     old = snapshot(engine, cash=11_434_970.20, total=before_nav)
     for _ in range(4):
         engine._apply_account_snapshot(old)
@@ -164,6 +163,96 @@ def test_valid_deposit_withdrawal_and_external_freeze(engine):
     assert engine.get_execution_budget(1)["available_cash"] == 70000
     make_order(engine, amount=6000)
     assert 9900 < engine.get_execution_budget(1)["available_cash"] < 10000
+
+
+def test_late_fee_debits_use_only_unspent_same_day_allowance(engine):
+    obj, plan = make_order(engine)
+    engine._apply_virtual_order_fill(obj, plan, {"status": "filling", "filled": 400, "price": 10})
+    engine._apply_virtual_order_fill(obj, plan, {"status": "filled", "filled": 1000, "price": 10, "commission": 4})
+    sp = engine._portfolio.subportfolios[1]
+    engine._apply_account_snapshot(snapshot(engine))
+    assert engine.get_execution_budget(1)["cash_ready"]
+    assert engine._execution.fee_allowance == pytest.approx(31)  # One order minimum, less the fee already booked.
+
+    debit = snapshot(engine, cash=sp.available_cash - 10, total=105000)
+    engine._apply_account_snapshot(debit)
+    engine._apply_account_snapshot(debit)
+    assert sp.available_cash == pytest.approx(89986)
+    assert engine._execution.fee_allowance == pytest.approx(21)
+    cents = snapshot(engine, cash=89985.74, total=105000)
+    engine._apply_account_snapshot(cents)
+    assert sp.available_cash == pytest.approx(89985.74)
+    assert engine._execution.fee_allowance == pytest.approx(20.74)
+    saved = engine._execution.export()
+    engine._restore_execution_state(saved)
+
+    for delta in (-22, 10):
+        engine._apply_account_snapshot(snapshot(engine, cash=sp.available_cash + delta, total=105000))
+        assert engine.get_execution_budget(1)["blocked"]
+        assert sp.available_cash == pytest.approx(89985.74)
+    clock = engine._now()
+    engine._now = lambda: clock + timedelta(days=1)
+    engine._apply_account_snapshot(snapshot(engine, cash=89976, total=105000))
+    assert engine.get_execution_budget(1)["blocked"]
+    assert sp.available_cash == pytest.approx(89985.74)
+
+
+@pytest.mark.parametrize("bad_positions", [None, [], [{"security": "000001.XSHE"}]])
+def test_fee_sized_debit_requires_broker_fill_quantities(engine, bad_positions):
+    obj, plan = make_order(engine)
+    engine._apply_virtual_order_fill(obj, plan, {"status": "filled", "filled": 1000, "price": 10})
+    engine._apply_account_snapshot({"available_cash": 89980, "total_value": 105000, "positions": bad_positions})
+    assert engine.get_execution_budget(1)["block_reason"] == "positions_before_fill"
+    assert engine._portfolio.subportfolios[1].available_cash == 90000
+    current = snapshot(engine, cash=89980, total=105000)
+    current["positions"][0]["security"] = "000001.SZ"
+    engine._apply_account_snapshot(current)
+    assert engine.get_execution_budget(1)["cash_ready"]
+    assert engine._portfolio.subportfolios[1].available_cash == 89980
+
+
+@pytest.mark.asyncio
+async def test_confirmed_order_syncs_cash_at_end_of_submission(engine):
+    async def filled(order_id):
+        engine.broker.snapshot = {
+            "available_cash": 98997, "total_value": 100000,
+            "positions": [{"security": "000001.XSHE", "amount": 100, "market_value": 1000}],
+        }
+        return {"status": "filled", "filled": 100, "price": 10}
+
+    engine.broker.get_order_status = filled
+    order("000001.XSHE", 100, LimitOrderStyle(10), pindex=1, wait_timeout=0)
+    await engine._process_orders(engine.context.current_dt)
+    assert engine._portfolio.subportfolios[1].available_cash == 98997
+    assert engine.get_execution_budget(1)["cash_ready"]
+
+
+@pytest.mark.asyncio
+async def test_slow_account_poll_cannot_restore_cash_from_before_a_fill(engine, monkeypatch):
+    engine._loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), asyncio.Event()
+    before = snapshot(engine)
+
+    async def delayed_read(query):
+        started.set()
+        await release.wait()
+        return before
+
+    monkeypatch.setattr(engine, "_run_blocking", delayed_read)
+    poll = asyncio.create_task(engine._account_sync_step())
+    await started.wait()
+    try:
+        obj, plan = make_order(engine)
+        engine._apply_virtual_order_fill(obj, plan, {"status": "filled", "filled": 1000, "price": 10})
+        engine.broker.snapshot = snapshot(engine, cash=89980)
+        engine.refresh_account_snapshot(force=True)
+    finally:
+        release.set()
+        await poll
+    sp = engine._portfolio.subportfolios[1]
+    assert sp.available_cash == 89980
+    assert sp.positions[obj.security].total_amount == 1000
+    assert engine.get_execution_budget(1)["cash_ready"]
 
 
 def test_cancel_without_cumulative_quantity_keeps_reservation(engine):

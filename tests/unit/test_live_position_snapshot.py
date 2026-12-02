@@ -3,24 +3,10 @@ from datetime import datetime
 import pytest
 
 from bullet_trade.core.live_engine import LiveEngine
-from bullet_trade.core.models import Context, Portfolio
 
 
 def _build_engine() -> LiveEngine:
-    engine = LiveEngine.__new__(LiveEngine)
-    engine.context = Context(
-        portfolio=Portfolio(
-            available_cash=0.0,
-            transferable_cash=0.0,
-            total_value=0.0,
-            starting_cash=0.0,
-        ),
-        current_dt=datetime(2026, 7, 14),
-    )
-    engine._initial_nav_synced = False
-    engine._pending_virtual_orders = {}
-    engine._active_order_submissions = 0
-    return engine
+    return LiveEngine(__file__, now_provider=lambda: datetime(2026, 7, 14))
 
 
 def test_account_snapshot_and_overview_accept_last_price(caplog):
