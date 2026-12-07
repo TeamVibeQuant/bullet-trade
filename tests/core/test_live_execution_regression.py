@@ -716,6 +716,120 @@ async def test_restart_binds_an_unacknowledged_submission_by_client_remark(engin
 
 
 @pytest.mark.asyncio
+async def test_canceling_order_re_cancels_after_sustained_open_reversion_and_caps_retries(engine, overdue_order, tmp_path):
+    engine._loop = asyncio.get_running_loop()
+    engine.config.cancel_revert_retry_seconds = 120
+    engine.config.cancel_revert_max_retries = 2
+    cancel = AsyncMock(return_value=True)
+    engine.broker.cancel_order = cancel
+
+    # Broker confirms canceling first.
+    engine.broker.statuses["1631"]["status"] = "canceling"
+    await engine._order_sync_step()
+    cancel.assert_not_awaited()
+
+    # Transient open report starts the observation clock without immediate cancel.
+    engine.broker.statuses["1631"]["status"] = "open"
+    await engine._order_sync_step()
+    pending = engine._pending_virtual_orders["1631"]
+    assert pending.reverted_open_since is not None
+    cancel.assert_not_awaited()
+
+    # Returning to canceling resets the observation timer.
+    pending.reverted_open_since = datetime.now() - timedelta(seconds=100)
+    engine.broker.statuses["1631"]["status"] = "canceling"
+    await engine._order_sync_step()
+    assert pending.reverted_open_since is None
+    cancel.assert_not_awaited()
+
+    # Sustained open reversion past 120s triggers retry #1.
+    engine.broker.statuses["1631"]["status"] = "open"
+    await engine._order_sync_step()
+    pending.reverted_open_since = datetime.now() - timedelta(seconds=125)
+    await engine._order_sync_step()
+    assert cancel.await_count == 1
+    assert engine._execution.orders[overdue_order.order_id]["cancel_revert_retry_count"] == 1
+
+    # Staying open while cancel_request_state is "requested" does not spam cancel.
+    pending.last_cancel_at = datetime.now() - timedelta(minutes=5)
+    await engine._order_sync_step()
+    assert cancel.await_count == 1
+
+    # Broker confirms canceling again, then reverts to open past 120s -> retry #2 (hits cap).
+    engine.broker.statuses["1631"]["status"] = "canceling"
+    await engine._order_sync_step()
+    engine.broker.statuses["1631"]["status"] = "open"
+    await engine._order_sync_step()
+    pending.last_cancel_at = datetime.now() - timedelta(minutes=5)
+    pending.reverted_open_since = datetime.now() - timedelta(seconds=125)
+    await engine._order_sync_step()
+    assert cancel.await_count == 2
+    assert engine._execution.orders[overdue_order.order_id]["cancel_revert_retry_count"] == 2
+
+    # Even after another canceling -> open cycle and process restart, max_retries cap is preserved.
+    engine.broker.statuses["1631"]["status"] = "canceling"
+    await engine._order_sync_step()
+    restored = LiveEngine(engine.strategy_path, live_config={
+        "runtime_dir": str(tmp_path / "runtime"),
+        "cancel_revert_retry_seconds": 120,
+        "cancel_revert_max_retries": 2,
+    })
+    restored.broker = engine.broker
+    restored._loop = asyncio.get_running_loop()
+    restored._restore_subportfolios()
+    register_portfolio(restored._portfolio)
+    register_execution_state(restored._execution.export, restored._execution_lock)
+    restored.broker.statuses["1631"]["status"] = "open"
+    await restored._order_sync_step()
+    restored._pending_virtual_orders["1631"].reverted_open_since = datetime.now() - timedelta(seconds=125)
+    await restored._order_sync_step()
+    assert cancel.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_canceling_revert_refusal_respects_retry_cap_and_cooldown(engine, overdue_order):
+    engine._loop = asyncio.get_running_loop()
+    engine.config.cancel_revert_retry_seconds = 120
+    engine.config.cancel_revert_max_retries = 1
+    cancel = AsyncMock(return_value=False)
+    engine.broker.cancel_order = cancel
+
+    engine.broker.statuses["1631"]["status"] = "canceling"
+    await engine._order_sync_step()
+    engine.broker.statuses["1631"]["status"] = "open"
+    await engine._order_sync_step()
+    pending = engine._pending_virtual_orders["1631"]
+    pending.reverted_open_since = datetime.now() - timedelta(seconds=125)
+    await engine._order_sync_step()
+    assert cancel.await_count == 1
+    assert engine._execution.orders[overdue_order.order_id]["cancel_request_state"] == "canceling"
+
+    # Explicit refusal during reversion retry must not clear state to None and bypass max_retries.
+    pending.last_cancel_at = datetime.now() - timedelta(minutes=5)
+    await engine._order_sync_step()
+    pending.reverted_open_since = datetime.now() - timedelta(seconds=125)
+    await engine._order_sync_step()
+    assert cancel.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_canceling_revert_never_recancels_previous_day_restored_order(engine, restored_sell):
+    engine._loop = asyncio.get_running_loop()
+    engine.config.cancel_revert_retry_seconds = 1
+    engine.config.cancel_revert_max_retries = 3
+    engine.broker.statuses["1631"] = {
+        "security": "000988.XSHE",
+        "order_remark": restored_sell["remark"],
+        "status": "open",
+        "filled": 0,
+    }
+    pending = engine._pending_virtual_orders["1631"]
+    pending.reverted_open_since = datetime.now() - timedelta(minutes=10)
+    await engine._order_sync_step()
+    engine.broker.cancel_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_fresh_missing_submission_is_not_released_at_restart(engine, restored_sell):
     engine._loop = asyncio.get_running_loop()
     engine._pending_virtual_orders["1631"].created_at = datetime.now()

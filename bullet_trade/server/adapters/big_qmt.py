@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -115,7 +116,10 @@ def load_big_qmt_gateway_config(server_config: ServerConfig) -> BigQmtGatewayCon
         shm_name=get_env("BIG_QMT_SHM_NAME", IPC_DEFAULT_NAME) or IPC_DEFAULT_NAME,
         shm_size=int(get_env("BIG_QMT_SHM_SIZE", str(IPC_DEFAULT_SIZE))),
         shm_poll_seconds=get_env_float("BIG_QMT_SHM_POLL_SECONDS", 0.01),
-        shm_journal=get_env("BIG_QMT_SHM_JOURNAL", ".bullet-trade/big_qmt_shm.sqlite3"),
+        shm_journal=os.path.expandvars(
+            get_env("BIG_QMT_SHM_JOURNAL", ".bullet-trade/big_qmt_shm.sqlite3")
+            or ".bullet-trade/big_qmt_shm.sqlite3"
+        ),
     )
     if cfg.transport not in {"shm", "http"}:
         raise ValueError("BIG_QMT_GATEWAY_TRANSPORT must be shm or http")

@@ -1,6 +1,7 @@
 """External-process persistence and authentication for the QMT shared-memory RPC."""
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -12,6 +13,15 @@ from .shared_memory_rpc import ShmError, ShmRpcClient
 
 MUTATING_PATHS = frozenset(("/place_order", "/cancel_order", "/api/order/buy",
                             "/api/order/sell", "/api/order/cancel_all", "/api/order/cancel_order"))
+_TRANSIENT_SQLITE_MARKERS = ("readonly", "locked", "busy", "unable to open")
+_SQLITE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
+
+
+def _is_transient_sqlite_error(exc):
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _TRANSIENT_SQLITE_MARKERS)
 
 
 class ShmJournal:
@@ -21,25 +31,47 @@ Only the external server opens this SQLite file. No credentials are recorded.
 An operator must reconcile and resolve pending intents after an uncertain outcome.
 """
     def __init__(self, path, channel):
-        self.path, self.channel = Path(path).expanduser().resolve(), channel
+        self.path = Path(os.path.expandvars(str(path))).expanduser().resolve()
+        self.channel = channel
+        self._saved_tags_json = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = self.connect()
-        try:
+        def _init_schema(db):
             with db:
                 db.execute("CREATE TABLE IF NOT EXISTS intents (channel TEXT, key TEXT, fingerprint TEXT, request_id TEXT, created REAL, response TEXT, details TEXT, PRIMARY KEY(channel,key))")
                 db.execute("CREATE TABLE IF NOT EXISTS state (channel TEXT PRIMARY KEY, value TEXT)")
-        finally:
-            db.close()
+        self._run_sqlite(_init_schema)
 
     def connect(self):
         # Short transactions, FULL sync; do not share sqlite connections across threads.
         db = sqlite3.connect(str(self.path), timeout=10)
-        db.execute("PRAGMA synchronous=FULL")
+        try:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA journal_mode=PERSIST")
+            db.execute("PRAGMA synchronous=FULL")
+        except Exception:
+            db.close()
+            raise
         return db
 
+    def _run_sqlite(self, operation):
+        last_exc = None
+        for attempt in range(len(_SQLITE_RETRY_DELAYS) + 1):
+            db = None
+            try:
+                db = self.connect()
+                return operation(db)
+            except sqlite3.OperationalError as exc:
+                if not _is_transient_sqlite_error(exc) or attempt >= len(_SQLITE_RETRY_DELAYS):
+                    raise
+                last_exc = exc
+                time.sleep(_SQLITE_RETRY_DELAYS[attempt])
+            finally:
+                if db is not None:
+                    db.close()
+        raise last_exc
+
     def begin(self, key, fingerprint, request_id, details=None):
-        db = self.connect()
-        try:
+        def _op(db):
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute("SELECT fingerprint,response FROM intents WHERE channel=? AND key=?", (self.channel, key)).fetchone()
@@ -52,33 +84,35 @@ An operator must reconcile and resolve pending intents after an uncertain outcom
                 if pending:
                     raise ShmError("IPC_OUTCOME_UNKNOWN", "Unresolved trading request %s in %s; reconcile orders and resolve journal intent before new trades" % (pending[0], self.path), True)
                 db.execute("INSERT INTO intents VALUES (?,?,?,?,?,NULL,?)", (self.channel, key, fingerprint, request_id, time.time(), json.dumps(details or {}, ensure_ascii=False)))
-        finally:
-            db.close()
-        return None
+            return None
+        return self._run_sqlite(_op)
 
     def finish(self, key, response):
-        db = self.connect()
-        try:
+        encoded = json.dumps(response, ensure_ascii=False)
+        def _op(db):
             with db:
-                db.execute("UPDATE intents SET response=? WHERE channel=? AND key=?", (json.dumps(response, ensure_ascii=False), self.channel, key))
-        finally:
-            db.close()
+                db.execute("UPDATE intents SET response=? WHERE channel=? AND key=?", (encoded, self.channel, key))
+        self._run_sqlite(_op)
 
     def load_tags(self):
-        db = self.connect()
-        try:
-            row = db.execute("SELECT value FROM state WHERE channel=?", (self.channel,)).fetchone()
-            return json.loads(row[0]) if row else {"by_id": {}, "pending": []}
-        finally:
-            db.close()
+        def _op(db):
+            return db.execute("SELECT value FROM state WHERE channel=?", (self.channel,)).fetchone()
+        row = self._run_sqlite(_op)
+        if not row:
+            return {"by_id": {}, "pending": []}
+        loaded = json.loads(row[0])
+        self._saved_tags_json = json.dumps(loaded, ensure_ascii=False, sort_keys=True)
+        return loaded
 
     def save_tags(self, tags):
-        db = self.connect()
-        try:
+        encoded = json.dumps(tags, ensure_ascii=False, sort_keys=True)
+        if encoded == self._saved_tags_json:
+            return
+        def _op(db):
             with db:
-                db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (self.channel, json.dumps(tags, ensure_ascii=False)))
-        finally:
-            db.close()
+                db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (self.channel, encoded))
+        self._run_sqlite(_op)
+        self._saved_tags_json = encoded
 
 
 class BigQmtShmTransport:

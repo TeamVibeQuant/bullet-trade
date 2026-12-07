@@ -279,6 +279,74 @@ def test_journal_conflicting_payload_rejected(tmp_path):
     assert err.value.code == "IPC_IDEMPOTENCY_CONFLICT"
 
 
+def test_journal_expands_env_skips_unchanged_tags_and_retries_transient_locks(tmp_path, monkeypatch):
+    import sqlite3
+    from bullet_trade.server import big_qmt_shm
+
+    monkeypatch.setenv("BT_TEST_SHM_DIR", str(tmp_path))
+    monkeypatch.setattr(big_qmt_shm, "_SQLITE_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    raw_path = "%BT_TEST_SHM_DIR%/nested/journal.sqlite3" if sys.platform == "win32" else "$BT_TEST_SHM_DIR/nested/journal.sqlite3"
+    journal = ShmJournal(raw_path, "channel")
+    assert journal.path == (tmp_path / "nested" / "journal.sqlite3").resolve()
+
+    real_connect = journal.connect
+    connect_calls = []
+
+    def counting_connect():
+        connect_calls.append(1)
+        return real_connect()
+
+    monkeypatch.setattr(journal, "connect", counting_connect)
+    tags = {"by_id": {"2711": {"remark": "bt:test:1"}}, "pending": []}
+    journal.save_tags(tags)
+    journal.save_tags({"pending": [], "by_id": {"2711": {"remark": "bt:test:1"}}})
+    assert len(connect_calls) == 1
+
+    # Fresh journal loading tags primes the dedup cache so unchanged echoes skip SQLite writes.
+    reopened = ShmJournal(raw_path, "channel")
+    reopened_calls = []
+    reopened_real_connect = reopened.connect
+
+    def reopened_connect():
+        reopened_calls.append(1)
+        return reopened_real_connect()
+
+    monkeypatch.setattr(reopened, "connect", reopened_connect)
+    assert reopened.load_tags() == tags
+    assert len(reopened_calls) == 1
+    reopened.save_tags(tags)
+    assert len(reopened_calls) == 1
+
+    # Transient readonly / unable-to-open errors during writes are retried safely.
+    failures = iter([
+        sqlite3.OperationalError("attempt to write a readonly database"),
+        sqlite3.OperationalError("unable to open database file"),
+    ])
+
+    def flaky_connect():
+        err = next(failures, None)
+        if err is not None:
+            raise err
+        return real_connect()
+
+    monkeypatch.setattr(journal, "connect", flaky_connect)
+    updated_tags = {"by_id": {"2711": {"remark": "bt:test:2"}}, "pending": []}
+    journal.save_tags(updated_tags)
+    assert ShmJournal(raw_path, "channel").load_tags() == updated_tags
+
+    # Non-transient OperationalError fails immediately without retry.
+    non_transient_attempts = []
+
+    def broken_connect():
+        non_transient_attempts.append(1)
+        raise sqlite3.OperationalError("no such table: missing")
+
+    monkeypatch.setattr(journal, "connect", broken_connect)
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        journal.load_tags()
+    assert len(non_transient_attempts) == 1
+
+
 def test_local_queue_timeout_does_not_create_or_send_intent(tmp_path):
     cfg = BigQmtGatewayConfig(timeout_seconds=0.02, shm_journal=str(tmp_path / "journal.db"))
     transport = BigQmtShmTransport(cfg)

@@ -140,6 +140,8 @@ class LiveConfig:
     calendar_retry_minutes: int = 1
     portfolio_refresh_throttle_ms: int = 200
     pending_order_timeout: int = 60
+    cancel_revert_retry_seconds: int = 120
+    cancel_revert_max_retries: int = 3
 
     @classmethod
     def load(cls, overrides: Optional[Dict[str, Any]] = None) -> "LiveConfig":
@@ -178,6 +180,8 @@ class LiveConfig:
                     raw.get('pending_order_open_timeout', default_pending_order_timeout),
                 )
             ),
+            cancel_revert_retry_seconds=int(raw.get('cancel_revert_retry_seconds', 120)),
+            cancel_revert_max_retries=int(raw.get('cancel_revert_max_retries', 3)),
         )
 
 
@@ -204,6 +208,8 @@ class _PendingVirtualOrder:
     last_open_log_at: Optional[datetime] = None
     last_cancel_at: Optional[datetime] = None
     restored: bool = False
+    reverted_open_since: Optional[datetime] = None
+    cancel_revert_exhausted_logged: bool = False
 
 
 def _execution_locked(method):
@@ -2786,6 +2792,26 @@ class LiveEngine:
                 dirty = True
             ledger_row = self._execution.orders.get(str(order.order_id))
             terminal = ledger_row["terminal"] if ledger_row is not None else status_text in TERMINAL
+            if terminal or status_text == OrderStatus.canceling.value:
+                pending.reverted_open_since = None
+                pending.cancel_revert_exhausted_logged = False
+            elif has_status_snapshot:
+                if status_text in {"open", "filling"}:
+                    if self._get_cancel_request_state(order) == OrderStatus.canceling.value:
+                        if pending.reverted_open_since is None:
+                            pending.reverted_open_since = now
+                            if not (pending.restored and pending.created_at.date() < now.date()):
+                                log.warning(
+                                    "已报待撤订单状态回退为 %s，持续观察 %.0fs 后将尝试补撤: order_id=%s, stock=%s",
+                                    status_text,
+                                    self._cancel_revert_retry_seconds(),
+                                    order_id,
+                                    plan.security,
+                                )
+                    else:
+                        pending.reverted_open_since = None
+                else:
+                    pending.reverted_open_since = None
             if terminal:
                 self._pending_virtual_orders.pop(order_id, None)
                 dirty = True
@@ -2940,6 +2966,17 @@ class LiveEngine:
             return raw_status.value
         return str(raw_status or "").lower()
 
+    def _config_value(self, name: str, default: Any) -> Any:
+        if hasattr(self.config, name):
+            value = getattr(self.config, name)
+            if value is not None:
+                return value
+        if isinstance(self.config, dict):
+            value = self.config.get(name)
+            if value is not None:
+                return value
+        return default
+
     def _pending_order_timeout_seconds(self) -> float:
         default_s = max(60, int(getattr(self.config, "trade_max_wait_time", 16) or 16) * 3)
         try:
@@ -2947,6 +2984,20 @@ class LiveEngine:
         except Exception:
             value = float(default_s)
         return max(5.0, value)
+
+    def _cancel_revert_retry_seconds(self) -> float:
+        try:
+            value = float(self._config_value("cancel_revert_retry_seconds", 120))
+        except Exception:
+            value = 120.0
+        return max(1.0, value)
+
+    def _cancel_revert_max_retries(self) -> int:
+        try:
+            value = int(self._config_value("cancel_revert_max_retries", 3))
+        except Exception:
+            value = 3
+        return max(0, value)
 
     def _extract_broker_order_ids(self, orders_snapshot: Any) -> Optional[Set[str]]:
         if orders_snapshot is None:
@@ -2994,15 +3045,42 @@ class LiveEngine:
             return True
         return False
 
-    def _set_cancel_request_state(self, order: Order, new_state: Optional[str]) -> bool:
+    def _get_cancel_request_state(self, order: Order) -> Optional[str]:
+        with self._execution_lock:
+            row = self._execution.orders.get(str(order.order_id))
+            state = row if row is not None else order.extra
+            value = state.get("cancel_request_state")
+            return str(value) if value is not None else None
+
+    def _get_cancel_revert_retry_count(self, order: Order) -> int:
+        with self._execution_lock:
+            row = self._execution.orders.get(str(order.order_id))
+            state = row if row is not None else order.extra
+            try:
+                return max(0, int(state.get("cancel_revert_retry_count") or 0))
+            except Exception:
+                return 0
+
+    def _set_cancel_request_state(
+        self,
+        order: Order,
+        new_state: Optional[str],
+        *,
+        allow_from_canceling: bool = False,
+        increment_revert_retry: bool = False,
+    ) -> bool:
         """Record a request before dispatch and retain broker-confirmed cancellation in progress."""
         with self._execution_lock:
             row = self._execution.orders.get(str(order.order_id))
             state = row if row is not None else order.extra
             current = state.get("cancel_request_state")
-            if current == new_state or current == OrderStatus.canceling.value:
+            if current == new_state:
+                return False
+            if current == OrderStatus.canceling.value and not allow_from_canceling:
                 return False
             state["cancel_request_state"] = new_state
+            if increment_revert_retry:
+                state["cancel_revert_retry_count"] = max(0, int(state.get("cancel_revert_retry_count") or 0)) + 1
         if row is not None:
             # Checkpoint the current ledger even when the broker cannot refresh the account.
             save_subportfolios(refresh_from_broker=False)
@@ -3023,7 +3101,49 @@ class LiveEngine:
         now = datetime.now()
         if pending.last_cancel_at and (now - pending.last_cancel_at).total_seconds() < 30:
             return False
-        if not self._set_cancel_request_state(pending.order, "requested"):
+        retrying_revert = False
+        retry_attempt = 0
+        max_retries = 0
+        reverted_for_s = 0.0
+        cancel_state = self._get_cancel_request_state(pending.order)
+        if cancel_state == OrderStatus.canceling.value:
+            if (
+                not has_status_snapshot
+                or status_text not in {"open", "filling"}
+                or pending.reverted_open_since is None
+                or (pending.restored and pending.created_at.date() < now.date())
+            ):
+                return False
+            revert_wait_s = self._cancel_revert_retry_seconds()
+            reverted_for_s = (now - pending.reverted_open_since).total_seconds()
+            if reverted_for_s < revert_wait_s:
+                return False
+            max_retries = self._cancel_revert_max_retries()
+            retry_count = self._get_cancel_revert_retry_count(pending.order)
+            if max_retries <= 0 or retry_count >= max_retries:
+                if not pending.cancel_revert_exhausted_logged:
+                    pending.cancel_revert_exhausted_logged = True
+                    log.warning(
+                        "已报待撤订单持续回退为 %s (%.1fs)，已达最大补撤次数(%d)，停止自动补撤，请人工检查券商柜台: order_id=%s, stock=%s",
+                        status_text,
+                        reverted_for_s,
+                        max_retries,
+                        order_id,
+                        pending.plan.security,
+                    )
+                return False
+            if not self._set_cancel_request_state(
+                pending.order,
+                "requested",
+                allow_from_canceling=True,
+                increment_revert_retry=True,
+            ):
+                return False
+            retrying_revert = True
+            retry_attempt = retry_count + 1
+            pending.reverted_open_since = None
+            pending.cancel_revert_exhausted_logged = False
+        elif not self._set_cancel_request_state(pending.order, "requested"):
             return False
         pending.last_cancel_at = now
         try:
@@ -3047,11 +3167,33 @@ class LiveEngine:
                 return True
         elif broker_status == OrderStatus.canceling.value:
             self._set_cancel_request_state(pending.order, broker_status)
-        elif accepted is False and self._set_cancel_request_state(pending.order, None):
-            log.warning("超时订单撤单未获受理，保留预算等待重试: order_id=%s", order_id)
-            return False
-        log.info("超时订单已请求撤单，继续查询成交和终态: order_id=%s, stock=%s, status=%s, elapsed=%.1fs",
-                 order_id, pending.plan.security, broker_status or status_text or "unknown", elapsed_s)
+        elif accepted is False:
+            if retrying_revert:
+                self._set_cancel_request_state(pending.order, OrderStatus.canceling.value)
+                log.warning(
+                    "已报待撤回退订单第 %d/%d 次补撤未获受理，保留预算继续观察: order_id=%s",
+                    retry_attempt,
+                    max_retries,
+                    order_id,
+                )
+                return False
+            if self._set_cancel_request_state(pending.order, None):
+                log.warning("超时订单撤单未获受理，保留预算等待重试: order_id=%s", order_id)
+                return False
+        if retrying_revert:
+            log.warning(
+                "已报待撤订单持续回退为 %s (%.1fs)，已发起第 %d/%d 次补撤，继续查询成交和终态: order_id=%s, stock=%s, status=%s",
+                status_text,
+                reverted_for_s,
+                retry_attempt,
+                max_retries,
+                order_id,
+                pending.plan.security,
+                broker_status or status_text or "unknown",
+            )
+        else:
+            log.info("超时订单已请求撤单，继续查询成交和终态: order_id=%s, stock=%s, status=%s, elapsed=%.1fs",
+                     order_id, pending.plan.security, broker_status or status_text or "unknown", elapsed_s)
         return False
 
     async def _risk_step(self) -> None:

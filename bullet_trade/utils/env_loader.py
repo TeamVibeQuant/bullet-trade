@@ -333,6 +333,8 @@ def get_live_trade_config() -> dict:
             "PENDING_ORDER_TIMEOUT",
             max(60, get_env_int("TRADE_MAX_WAIT_TIME", 16) * 3),
         ),
+        "cancel_revert_retry_seconds": get_env_int("CANCEL_REVERT_RETRY_SECONDS", 120),
+        "cancel_revert_max_retries": get_env_int("CANCEL_REVERT_MAX_RETRIES", 3),
         "g_autosave_interval": get_env_int("G_AUTOSAVE_INTERVAL", 60),
         "g_autosave_enabled": get_env_bool("G_AUTOSAVE_ENABLED", True),
         "tick_subscription_limit": get_env_int("TICK_SUBSCRIPTION_LIMIT", 100),
