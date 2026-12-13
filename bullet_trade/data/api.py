@@ -71,6 +71,12 @@ def _create_provider(
     target = _normalize_provider_name(provider_name or config.get("default") or "jqdata")
     overrides = overrides or {}
 
+    if target == "mdhub":
+        from .providers.mdhub import MDHubProvider
+
+        provider_cfg = dict(config.get("mdhub", {}) or {})
+        provider_cfg.update(overrides)
+        return MDHubProvider(provider_cfg)
     if target == "jqdata":
         from .providers.jqdata import JQDataProvider
 
@@ -1736,6 +1742,18 @@ class BacktestCurrentData:
         if cache_key in self._cache:
             return self._cache[cache_key]
 
+        # Local/coarser-bar providers can supply a clock-safe quote directly.
+        # Inspect the class to avoid invoking an optional SDK fallback resolver.
+        quote_fn = getattr(type(_provider), "get_backtest_current", None)
+        if callable(quote_fn):
+            fq = get_settings().options.get("backtest_price_fq", "pre")
+            values = quote_fn(_provider, security, current_dt, fq=fq)
+            data = SecurityUnitData(security=security, **values)
+            self._cache[cache_key] = data
+            if data_session is not None:
+                data_session.set_current_bar_value(("current_data", security, current_dt), data)
+            return data
+
         try:
 
             def _decide_window(ts: Union[datetime, Date]) -> Dict[str, Any]:
@@ -2048,7 +2066,7 @@ def _ensure_history_view(api_name: str, date_value: Optional[Date]) -> None:
 
 
 def _raise_if_not_implemented(error: Exception) -> None:
-    if isinstance(error, NotImplementedError):
+    if isinstance(error, NotImplementedError) or getattr(type(_provider), "strict_data", False):
         raise
 
 

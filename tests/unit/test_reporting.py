@@ -168,3 +168,118 @@ def test_analysis_resample_aliases_work_across_supported_pandas_versions():
     assert monthly.index.year.tolist() == [2023, 2024, 2024]
     assert monthly.index.month.tolist() == [12, 1, 2]
     assert monthly.round(4).tolist() == [0.01, 0.02, -0.01]
+
+
+def test_interactive_html_report_payload_compounding_and_linked_views(tmp_path):
+    import re
+
+    results_dir = _prepare_results_dir(tmp_path)
+    pd.DataFrame(
+        [
+            {
+                "时间": "2024-01-02 09:34:00",
+                "标的": "600000.XSHG",
+                "数量": 1000,
+                "价格": 10.0,
+                "金额": 10000.0,
+                "手续费": 5.0,
+                "印花税": 0.0,
+                "总费用": 5.0,
+                "方向": "买入",
+            },
+            {
+                "时间": "2024-01-04 09:34:00",
+                "标的": "600000.XSHG",
+                "数量": -1000,
+                "价格": 11.0,
+                "金额": 11000.0,
+                "手续费": 5.0,
+                "印花税": 5.5,
+                "总费用": 10.5,
+                "方向": "卖出",
+            },
+        ]
+    ).to_csv(results_dir / "trades.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(
+        [
+            {
+                "date": "2024-01-03 15:05:00",
+                "code": "600000.XSHG",
+                "amount": 1000,
+                "avg_cost": 10.0,
+                "price": 10.5,
+                "value": 10500.0,
+                "floating_pnl": 500.0,
+                "floating_pnl_pct": 5.0,
+            }
+        ]
+    ).to_csv(results_dir / "daily_positions.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame([{"标的": "600000.XSHG", "盈亏(元)": 984.5, "名称": "浦发银行"}]).to_csv(
+        results_dir / "instrument_pnl.csv", index=False, encoding="utf-8-sig"
+    )
+
+    html = generate_html_report(results_dir=str(results_dir))
+    match = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html, re.S)
+    assert match is not None
+    payload = json.loads(match.group(1).replace("<\\/", "</"))
+
+    # 年度/月度收益率应为复利口径：(1 + 0.01) * (1 + 0.0148514851) - 1 = 2.50%
+    assert payload["annual"][0]["year"] == 2024
+    assert payload["annual"][0]["strategy"] == pytest.approx(2.5, abs=0.02)
+    assert payload["monthly"]["matrix"][0][0] == pytest.approx(2.5, abs=0.02)
+    assert payload["monthly"]["matrix"][0][1] is None  # 无交易月份不填 0.0%
+
+    # 标的中文名与交易归因
+    assert payload["names"]["600000.XSHG"] == "浦发银行"
+    assert len(payload["trades"]) == 2
+    assert "2024-01-03" in payload["positions"]
+    inst = payload["instruments"][0]
+    assert inst["code"] == "600000.XSHG"
+    assert inst["name"] == "浦发银行"
+    assert inst["pnl"] == pytest.approx(984.5, abs=0.01)
+    assert inst["buy_count"] == 1
+    assert inst["sell_count"] == 1
+
+    # 波动率指标应正确格式化百分号
+    assert payload["metrics_map"]["策略波动率"]["formatted"].endswith("%")
+    assert payload["metrics_map"]["下行波动率"]["formatted"].endswith("%")
+
+    # 五维归因数据结构完整
+    attr = payload["attribution"]
+    assert attr["concentration"]["positive_stock_count"] == 1
+    assert attr["roundtrips"]["total_count"] == 1
+    assert attr["roundtrips"]["win_rate"] == pytest.approx(100.0)
+    assert len(attr["timing_regime"]["full_invested"]["returns_pct"]) == 3
+    assert len(attr["execution"]["slots"]) >= 2
+    assert "cash_drag" in attr["execution"]
+
+
+def test_attribution_parses_regime_and_dynamic_position_log(tmp_path):
+    import re
+
+    results_dir = _prepare_results_dir(tmp_path)
+    (results_dir / "backtest.log").write_text(
+        "\n".join(
+            [
+                "2026-01-01 09:00:00 [INFO] [CSI300] 策略初始化完成, pindex=1, 初始资金=100000, 换手模式=原始排名替换, 动态MA=True, 当前MA=100, 当前判定的市场状态=bear, 动态控仓=True, 仓位状态=stabilizing, 动态系数=0.8800, 有效仓位比例=0.8800",
+                "2026-01-01 09:34:00 [INFO] [2024-01-02 09:34:00] [CSI300] MA牛熊识别: date=2024-01-01, index=000300.XSHG, close=3400.0, MA100=3500.0, market_state=defensive, regime=bear",
+                "2026-01-01 09:34:00 [WARNING] [2024-01-03 09:34:00] [CSI300 动态仓位切换] 乘数 0.88 -> 1.00, state=offensive(bull_trend), regime_mult=1.00, dd_mult=1.00(回撤=0.00%)",
+                "2026-01-01 09:34:00 [INFO] [2024-01-03 09:34:00] [CSI300] MA牛熊识别: date=2024-01-02, index=000300.XSHG, close=3600.0, MA30=3500.0, market_state=bull_trend, regime=bull",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    html = generate_html_report(results_dir=str(results_dir))
+    match = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html, re.S)
+    assert match is not None
+    payload = json.loads(match.group(1).replace("<\\/", "</"))
+    tr = payload["attribution"]["timing_regime"]
+    assert tr["log_available"] is True
+    assert tr["has_dynamic_pos"] is True
+    assert tr["switch_count"] == 1
+    assert {row["label"] for row in tr["regime_table"]} == {"bear", "bull"}
+    assert {row["label"] for row in tr["pos_state_table"]} == {"stabilizing", "offensive"}
+    assert tr["target_mults"] == [0.88, 1.0, 1.0]
+
+

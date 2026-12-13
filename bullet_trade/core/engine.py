@@ -705,6 +705,8 @@ class BacktestEngine:
                 g.extras = self.extras
             # 注入运行参数到 context
             self.context.run_params = {
+                "type": "full_backtest",
+                "run_type": "full_backtest",
                 "algorithm_id": self.algorithm_id,
                 "start_date": self.start_date.strftime("%Y-%m-%d"),
                 "end_date": self.end_date.strftime("%Y-%m-%d"),
@@ -1022,6 +1024,17 @@ class BacktestEngine:
         for current_dt in timeline:
             self._update_current_time(current_dt, previous_event_dt)
             previous_event_dt = current_dt
+
+            # Providers with clock-safe snapshots can mark holdings before callbacks,
+            # including the close used by NAV/drawdown controls after market hours.
+            if callable(getattr(type(get_data_provider()), "get_backtest_current", None)):
+                from ..data.api import get_current_data
+
+                quotes = get_current_data()
+                for sp in self.context.portfolio.subportfolios.values():
+                    for code, position in sp.positions.items():
+                        position.update_price(quotes[code].last_price)
+                self.context.portfolio.update_value()
 
             if not dividends_applied:
                 try:
@@ -1653,6 +1666,10 @@ class BacktestEngine:
         - 其他时段: 未复权日收盘价
         返回 None 表示无法获取。
         """
+        provider = get_data_provider()
+        quote_fn = getattr(type(provider), "get_backtest_current", None)
+        if callable(quote_fn):
+            return quote_fn(provider, security, current_dt, fq=fq_mode)["last_price"]
         try:
             t = current_dt.time() if isinstance(current_dt, datetime) else None
             if t and (Time(9, 25) <= t < Time(9, 31)):
@@ -1894,7 +1911,7 @@ class BacktestEngine:
         except Exception as ex:
             log.debug(f"目标订单预处理失败: {ex}")
         use_real_price = bool(settings.options.get("use_real_price"))
-        fq_mode = "pre" if use_real_price else "none"
+        fq_mode = settings.options.get("backtest_price_fq") or ("pre" if use_real_price else "none")
 
         for order in orders:
             try:
@@ -2380,7 +2397,7 @@ class BacktestEngine:
                 frequency="daily",
                 fields=["close"],
                 count=1,
-                fq="none",
+                fq=get_settings().options.get("backtest_price_fq", "none"),
             )
 
             if not df.empty:

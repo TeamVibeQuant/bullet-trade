@@ -310,6 +310,7 @@ def set_option(key: str, value: Any):
             - 'order_match_mode': 下单撮合模式（'bar_end'|'immediate'）
             - 'match_by_signal': 限价资金检查使用信号价(True)或撮合价(False)
             - 'fq_ref_date': 前复权参考日期（datetime.date）
+            - 'backtest_price_fq': 显式回测记账口径（mdhub 使用 'post'，成交/估值一致）
         value: 选项值
     """
     _settings.options[key] = value

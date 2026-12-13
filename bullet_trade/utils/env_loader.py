@@ -162,6 +162,10 @@ def get_data_provider_config() -> dict:
 
     return {
         "default": get_env("DEFAULT_DATA_PROVIDER", "jqdata"),
+        "mdhub": {
+            "data_dir": get_env("MDHUB_DATA_DIR", "/home/shengli/code/mdhub/data"),
+            "cache_dir": get_env("MDHUB_CACHE_DIR"),
+        },
         "jqdata": {
             "username": get_env("JQDATA_USERNAME"),
             "password": get_env("JQDATA_PASSWORD"),
