@@ -2,7 +2,7 @@
 
 提供单文件、数据驱动的量化回测分析工作台：
 - 紧凑 JSON 数据注入 + 前端按需渲染（大幅减小 DOM 体积、消除卡顿）
-- 净值/收益率/对数坐标切换、牛熊/控仓背景状态带、Top 5 最大回撤一键定位、仓位与成交多图联动
+- 双端时间窗口、区间收益额与收益率、原始资产与对数坐标、回撤定位、仓位与成交联动
 - 年度/月度复利收益分析 + 原生零依赖交互式日收益日历
 - 五维深度归因工作台：
   1) 个股归因、帕累托集中度 & Ex-Top-N 剔除极值检验
@@ -674,6 +674,75 @@ body {
 /* Charts Layout */
 .chart-box { width: 100%; min-height: 240px; }
 .chart-box-lg { height: 470px; }
+.window-tools, .window-dates, .window-axis, .window-stat > div {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.window-tools, .window-axis { justify-content: space-between; }
+.window-tools { padding: 12px 0; border-top: 1px solid var(--border-soft); }
+.window-dates { font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.window-dates input { min-width: 0; font-family: inherit; font-variant-numeric: tabular-nums; }
+[data-theme="dark"] .window-dates input { color-scheme: dark; }
+.window-nav { --grip: 18px; padding: 0 var(--grip); margin-bottom: 12px; }
+.window-rail {
+  position: relative; height: 48px; border-radius: 4px; background: var(--surface-alt);
+  touch-action: pan-y; user-select: none; cursor: pointer;
+}
+.window-preview, .window-selection { position: absolute; inset: 0; }
+.window-preview { overflow: hidden; }
+.window-preview svg { display: block; width: 100%; height: 100%; }
+.window-selection {
+  left: var(--lo); right: calc(100% - var(--hi)); background: var(--accent-soft);
+  border-block: 2px solid var(--accent); box-shadow: 0 0 0 100vw color-mix(in srgb, var(--surface) 60%, transparent);
+  cursor: grab;
+}
+.window-rail:active .window-selection { cursor: grabbing; }
+/* 两个手柄位于选区外侧，首末日重合时也可单独拖动。 */
+.window-rail input {
+  position: absolute; top: 0; margin: 0; padding: 0; border: 0;
+  width: calc(100% + var(--grip)); height: 100%;
+  appearance: none; background: transparent; outline: none; pointer-events: none;
+  --handle: linear-gradient(to right, white 2px, transparent 2px 5px, white 5px)
+            center / 7px 16px no-repeat var(--accent);
+}
+#window-start { left: calc(-1 * var(--grip)); }
+#window-end { left: 0; }
+.window-rail input::-webkit-slider-thumb {
+  appearance: none; pointer-events: auto; width: var(--grip); height: 48px;
+  background: var(--handle); border-radius: 5px; cursor: ew-resize; touch-action: none;
+}
+.window-rail input::-moz-range-thumb {
+  pointer-events: auto; width: var(--grip); height: 48px; border: 0;
+  background: var(--handle); border-radius: 5px; cursor: ew-resize; touch-action: none;
+}
+.window-rail input:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--text); outline-offset: 2px; }
+.window-rail input:focus-visible::-moz-range-thumb { outline: 2px solid var(--text); outline-offset: 2px; }
+.window-axis { margin-top: 4px; font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.window-stats {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 18px; margin-bottom: 8px; padding: 10px 14px; border-radius: 8px;
+  background: var(--surface-alt); font-variant-numeric: tabular-nums;
+}
+.window-stat { min-width: 0; color: var(--text-sec); font-size: 12px; }
+.window-stat > span { display: flex; align-items: center; gap: 6px; }
+.window-stat > span::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--series); }
+.window-stat strong { color: var(--text); font-size: 19px; letter-spacing: -0.02em; }
+.window-stat small { font-size: 12px; font-weight: 500; }
+.window-stat > div { column-gap: 10px; row-gap: 0; }
+#sec-curves .two-col > .card { margin-top: 0; }
+#sec-curves .chart-box-lg { height: clamp(370px, 45vh, 480px); }
+@media (max-width: 780px) {
+  .page { padding-inline: 10px; }
+  #sec-curves .card { padding-inline: 10px; }
+  .window-nav { --grip: 23px; }
+  .window-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px; }
+  .window-stat strong { font-size: 17px; }
+  .window-stat > div { flex-direction: column; align-items: flex-start; }
+  .window-axis .window-hint { display: none; }
+  .window-dates { gap: 5px; }
+  .window-dates .input, #range-presets .seg-btn { padding: 5px; font-size: 12px; }
+  .sticky-nav { position: static; }
+  #sec-curves { scroll-margin-top: 8px; }
+}
 .chart-box-md { height: 330px; }
 .chart-box-sm { height: 260px; }
 .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
@@ -836,7 +905,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
 
   <nav class="sticky-nav" aria-label="报告导航">
     <div class="nav-links" id="nav-links">
-      <a class="nav-link active" href="#sec-overview">核心概览</a>
+      <a class="nav-link active" href="#sec-overview">全期概览</a>
       <a class="nav-link" href="#sec-curves">净值与仓位</a>
       <a class="nav-link" href="#sec-returns">收益分布</a>
       <a class="nav-link" href="#sec-attribution">深度归因</a>
@@ -874,23 +943,48 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">总资产、基准与回撤走势</h3>
-          <p class="card-sub">拖拽框选缩放与下方仓位/成交图联动 · 点击曲线任意日期直接跳转「每日复盘」</p>
+          <h3 class="card-title">区间收益与回撤</h3>
+          <p class="card-sub">策略和基准各以所选首日收盘资产为起点，收益额与收益率从零计算。点击曲线可复盘当日交易。</p>
         </div>
         <div class="toolbar">
           <div class="seg-group" id="equity-mode-group">
-            <button type="button" class="seg-btn active" data-mode="value">资产金额 (元)</button>
-            <button type="button" class="seg-btn" data-mode="pct">累计收益率 (%)</button>
+            <button type="button" class="seg-btn active" data-mode="pct">收益率 (%)</button>
+            <button type="button" class="seg-btn" data-mode="pnl">收益额 (元)</button>
+            <button type="button" class="seg-btn" data-mode="value">原始资产 (元)</button>
           </div>
           <select id="bg-band-select" class="select" style="display:none;" title="在曲线背后叠加市场状态/仓位档位色带">
             <option value="none">背景色带: 关闭</option>
             <option value="regime">背景色带: 牛熊模型</option>
           </select>
-          <label class="check-pill" title="仅在资产金额视图下生效"><input type="checkbox" id="toggle-log-y"> 对数坐标</label>
+          <label class="check-pill" style="display:none"><input type="checkbox" id="toggle-log-y"> 对数坐标</label>
           <label class="check-pill"><input type="checkbox" id="toggle-dd-ann" checked> 回撤标注</label>
-          <div class="seg-group" id="range-presets"></div>
         </div>
       </div>
+      <div class="window-tools">
+        <div class="window-dates">
+          <input class="input" type="date" id="window-from" aria-label="区间开始日期">
+          <span>至</span>
+          <input class="input" type="date" id="window-to" aria-label="区间结束日期">
+          <span class="chip chip-accent" id="window-days"></span>
+        </div>
+        <div class="seg-group" id="range-presets" aria-label="快捷时间窗口"></div>
+      </div>
+      <div class="window-nav" role="group" aria-label="交易日时间窗口">
+        <div id="window-rail" class="window-rail">
+          <div class="window-preview" aria-hidden="true">
+            <svg id="window-spark" viewBox="0 0 1000 48" preserveAspectRatio="none"></svg>
+            <div class="window-selection"></div>
+          </div>
+          <input id="window-start" type="range" min="0" step="1" aria-label="窗口起始交易日">
+          <input id="window-end" type="range" min="0" step="1" aria-label="窗口结束交易日">
+        </div>
+        <div class="window-axis">
+          <span id="window-first"></span>
+          <span class="window-hint">拖动两端调整日期 · 拖动选区平移 · 方向键微调一个交易日</span>
+          <span id="window-last"></span>
+        </div>
+      </div>
+      <div id="window-stats" class="window-stats" aria-label="所选区间表现"></div>
       <div id="chart-equity" class="chart-box chart-box-lg"></div>
     </div>
 
@@ -1273,6 +1367,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
   const INDUSTRIES = DATA.industries || {};
   const DATES = D.dates || [];
   const DATE_IDX = new Map(DATES.map((d, i) => [d, i]));
+  const tradingTimes = DATES.map(d => Date.parse(d));
   const TRADES = DATA.trades || [];
   const POSITIONS = DATA.positions || {};
   const INSTRUMENTS = DATA.instruments || [];
@@ -1289,11 +1384,12 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
 
   const state = {
     theme: "light",
-    equityMode: "value",
+    equityMode: "pct",
     bgBand: "none",
     logY: false,
     showDdAnn: true,
-    activeRange: null,
+    lo: 0,
+    hi: DATES.length - 1,
     activeDdRank: null,
     activityMode: "count",
     attrTab: "stocks",
@@ -1321,7 +1417,6 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     expFilteredRows: [],
     expColumns: [],
     drawerCode: null,
-    syncingZoom: false,
   };
 
   function escHtml(s) {
@@ -1468,13 +1563,6 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         `<button type="button" class="btn btn-sm" id="reset-zoom-btn" style="display:none;">↺ 重置全区间</button>`;
     }
 
-    if (D.position_ratio && D.position_ratio.length) {
-      const avg = D.position_ratio.reduce((a, b) => a + (b || 0), 0) / D.position_ratio.length;
-      const minP = Math.min(...D.position_ratio);
-      const maxP = Math.max(...D.position_ratio);
-      document.getElementById("avg-pos-badge").textContent = `均值 ${avg.toFixed(1)}% · 区间 ${minP.toFixed(1)}% ~ ${maxP.toFixed(1)}%`;
-    }
-
     // 配置背景色带下拉选项
     const tr = ATTR.timing_regime || {};
     const bandSel = document.getElementById("bg-band-select");
@@ -1511,25 +1599,233 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
       const inYear = DATES.filter(d => d.startsWith(yr + "-"));
       return inYear.length ? [inYear[0], inYear[inYear.length - 1]] : null;
     }
-    const last = new Date(DATES[DATES.length - 1] + "T00:00:00");
-    const start = new Date(last);
-    if (presetId === "1m") start.setMonth(start.getMonth() - 1);
-    else if (presetId === "3m") start.setMonth(start.getMonth() - 3);
-    else if (presetId === "6m") start.setMonth(start.getMonth() - 6);
-    else if (presetId === "1y") start.setFullYear(start.getFullYear() - 1);
+    const last = new Date(DATES[DATES.length - 1] + "T00:00:00Z");
+    const months = { "1m": 1, "3m": 3, "6m": 6, "1y": 12 }[presetId];
+    const start = new Date(Date.UTC(last.getUTCFullYear(), last.getUTCMonth() - months, 1));
+    const monthEnd = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0));
+    start.setUTCDate(Math.min(last.getUTCDate(), monthEnd.getUTCDate()));
     const startStr = start.toISOString().slice(0, 10);
     const firstValid = DATES.find(d => d >= startStr) || DATES[0];
     return [firstValid, DATES[DATES.length - 1]];
   }
 
+  // Every change starts from the original closing values, never a previous zoom.
+  function windowReturns(values) {
+    const start = values[0];
+    const amount = values.map(v => Number.isFinite(start) && Number.isFinite(v) ? v - start : null);
+    const pct = amount.map(v => v != null && start > 0 ? v / start * 100 : null);
+    return { amount, pct };
+  }
+
+  function windowComparison(daily, lo, hi) {
+    const slice = values => values.slice(lo, hi + 1);
+    const dates = slice(daily.dates);
+    const values = slice(daily.total_value);
+    const benchmark = slice(daily.benchmark_value || []);
+    const strategy = windowReturns(values);
+    const bench = windowReturns(benchmark);
+    const diff = (a, b) => a.map((v, i) => v == null || b[i] == null ? null : v - b[i]);
+    const excess = { amount: diff(strategy.amount, bench.amount), pct: diff(strategy.pct, bench.pct) };
+
+    // A peak outside the selected interval must not affect its drawdown.
+    let peak = 0, trough = 0;
+    const drawdown = [], drops = [];
+    function finishDrop() {
+      if (trough !== peak) drops.push({start: dates[peak], end: dates[trough], dd_pct: drawdown[trough]});
+    }
+    values.forEach((v, i) => {
+      if (!Number.isFinite(v)) { drawdown.push(null); return; }
+      if (!(values[peak] > 0) || v >= values[peak]) {
+        finishDrop();
+        peak = trough = i;
+      }
+      drawdown.push(values[peak] > 0 ? (v / values[peak] - 1) * 100 : null);
+      if (drawdown[i] < drawdown[trough]) trough = i;
+    });
+    finishDrop();
+    drops.sort((a, b) => a.dd_pct - b.dd_pct);
+    return { dates, values, benchmark, strategy, bench, excess, drawdown, drops, slice };
+  }
+
+  let currentWindow = windowComparison(D, state.lo, state.hi);
+  let chartFrame = 0;
+  let detailTimer = 0;
+  function renderWindowSummary() {
+    const w = currentWindow, c = themeColors(), end = w.dates.length - 1;
+    const stats = document.getElementById("window-stats");
+    if (end < 0) { stats.hidden = true; return; }
+    function stat(key, label, color, rate, detail) {
+      const text = key === "excess" ? fmtSignedPct(rate).replace("%", "<small> 个百分点</small>") : fmtSignedPct(rate);
+      return `<div class="window-stat" data-series="${key}" style="--series:${color}">
+        <span>${escHtml(label)}</span>
+        <div><strong class="${pnlClass(rate)}">${text}</strong><span>${detail}</span></div>
+      </div>`;
+    }
+    function amount(series) {
+      const n = series.amount[end];
+      return n == null ? "—" : (n > 0 ? "+" : "") + fmtNum(n) + " 元";
+    }
+    let html = stat("strategy", "策略收益", c.accent, w.strategy.pct[end], amount(w.strategy));
+    if (M.has_benchmark) {
+      html += stat("benchmark", "基准收益 · " + M.benchmark, c.bench, w.bench.pct[end], amount(w.bench));
+      html += stat("excess", "策略 − 基准", c.excess, w.excess.pct[end], amount(w.excess));
+    }
+    const worst = w.drops[0];
+    html += stat("drawdown", "区间最大回撤", c.ddLine, worst ? worst.dd_pct : 0,
+      worst ? escHtml(worst.start + " → " + worst.end) : "无回撤");
+    stats.innerHTML = html;
+    const pos = w.slice(D.position_ratio).filter(Number.isFinite);
+    const avg = pos.reduce((a, b) => a + b, 0) / pos.length;
+    document.getElementById("avg-pos-badge").textContent = pos.length
+      ? `均值 ${avg.toFixed(1)}% · 区间 ${Math.min(...pos).toFixed(1)}% ~ ${Math.max(...pos).toFixed(1)}%` : "—";
+  }
+
+  function renderWindowPreview() {
+    const colors = themeColors();
+    const series = [[windowReturns(D.total_value).pct, colors.accent]];
+    if (M.has_benchmark) series.push([windowReturns(D.benchmark_value).pct, colors.bench]);
+    const all = series.flatMap(([values]) => values.filter(Number.isFinite));
+    const min = Math.min(0, ...all), extent = Math.max(0, ...all) - min || 1;
+    document.getElementById("window-spark").innerHTML = series.map(([values, color]) => {
+      let path = "";
+      values.forEach((value, i) => {
+        if (!Number.isFinite(value)) return;
+        const x = i * 1000 / Math.max(1, DATES.length - 1);
+        const y = 44 - 40 * (value - min) / extent;
+        path += (Number.isFinite(values[i - 1]) ? "L" : "M") + x.toFixed(2) + " " + y.toFixed(2);
+      });
+      return `<path d="${path}" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke" fill="none"/>`;
+    }).join("");
+  }
+
+  function syncWindowControls(preset) {
+    const {lo, hi} = state;
+    if (!DATES.length) return;
+    const rail = document.getElementById("window-rail");
+    const last = DATES.length - 1;
+    rail.style.setProperty("--lo", (last ? lo / last * 100 : 0) + "%");
+    rail.style.setProperty("--hi", (last ? hi / last * 100 : 100) + "%");
+    for (const [key, index] of [["start", lo], ["end", hi]]) {
+      const thumb = document.getElementById("window-" + key);
+      thumb.value = index;
+      thumb.setAttribute("aria-valuetext", DATES[index]);
+      thumb.title = DATES[index];
+    }
+    const from = document.getElementById("window-from"), to = document.getElementById("window-to");
+    from.value = to.min = DATES[lo];
+    to.value = from.max = DATES[hi];
+    document.getElementById("window-days").textContent = (hi - lo + 1) + " 个交易日";
+    const full = lo === 0 && hi === last;
+    const btn = document.getElementById("reset-zoom-btn");
+    if (btn) btn.style.display = full ? "none" : "inline-flex";
+    document.querySelectorAll("#range-presets .seg-btn").forEach(b => {
+      const active = b.dataset.range === (preset || (full ? "all" : null));
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    document.querySelectorAll(".dd-chip").forEach(ch => ch.classList.toggle("active", Number(ch.dataset.ddRank) === state.activeDdRank));
+  }
+
+  function setWindow(lo, hi, preset = null, ddRank = null) {
+    if (!DATES.length) return;
+    state.lo = Math.max(0, Math.min(lo, DATES.length - 1));
+    state.hi = Math.max(state.lo, Math.min(hi, DATES.length - 1));
+    state.activeDdRank = ddRank;
+    syncWindowControls(preset);
+    currentWindow = windowComparison(D, state.lo, state.hi);
+    renderWindowSummary();
+    // Keep the line chart live, but avoid rebuilding hundreds of SVG bars on
+    // every pointer move. The two smaller charts catch up when dragging pauses.
+    if (!chartFrame) chartFrame = requestAnimationFrame(() => {
+      chartFrame = 0;
+      renderEquityChart();
+      clearTimeout(detailTimer);
+      if (document.getElementById("window-rail").matches(":active")) {
+        detailTimer = setTimeout(renderWindowDetails, 90);
+      } else renderWindowDetails();
+    });
+  }
+
+  function renderWindowDetails() {
+    clearTimeout(detailTimer);
+    detailTimer = 0;
+    renderPositionChart();
+    renderActivityChart();
+  }
+
+  function setupWindowControls() {
+    const last = DATES.length - 1;
+    if (last < 0) return;
+    document.getElementById("window-first").textContent = DATES[0];
+    document.getElementById("window-last").textContent = DATES[last];
+    const from = document.getElementById("window-from"), to = document.getElementById("window-to");
+    from.min = DATES[0]; to.max = DATES[last];
+    from.addEventListener("change", () => {
+      const i = DATES.findIndex(d => d >= from.value);
+      setWindow(from.value ? (i < 0 ? state.hi : Math.min(i, state.hi)) : state.lo, state.hi);
+    });
+    to.addEventListener("change", () => {
+      const i = DATES.findIndex(d => d > to.value);
+      setWindow(state.lo, !to.value ? state.hi : (i < 0 ? last : i - 1));
+    });
+
+    for (const side of ["start", "end"]) {
+      const input = document.getElementById("window-" + side);
+      input.max = last;
+      input.disabled = !last;
+      input.addEventListener("input", () => {
+        if (side === "start") setWindow(Math.min(input.valueAsNumber, state.hi), state.hi);
+        else setWindow(state.lo, Math.max(input.valueAsNumber, state.lo));
+      });
+    }
+    const rail = document.getElementById("window-rail");
+    let drag = null;
+    rail.addEventListener("change", () => { if (detailTimer && !chartFrame) renderWindowDetails(); });
+    rail.addEventListener("pointerdown", ev => {
+      if (!last || ev.target.tagName === "INPUT" || !ev.isPrimary || ev.button !== 0) return;
+      const rect = rail.getBoundingClientRect();
+      const hit = Math.round((ev.clientX - rect.left) / rect.width * last);
+      if (hit < state.lo) setWindow(hit, state.hi);
+      else if (hit > state.hi) setWindow(state.lo, hit);
+      drag = { id: ev.pointerId, x: ev.clientX, width: rect.width, lo: state.lo, span: state.hi - state.lo };
+      rail.setPointerCapture(ev.pointerId);
+    });
+    rail.addEventListener("pointermove", ev => {
+      if (!drag || drag.id !== ev.pointerId) return;
+      const shift = Math.round((ev.clientX - drag.x) / drag.width * last);
+      const lo = Math.max(0, Math.min(last - drag.span, drag.lo + shift));
+      if (lo !== state.lo) setWindow(lo, lo + drag.span);
+    });
+    rail.addEventListener("lostpointercapture", ev => {
+      if (drag && drag.id === ev.pointerId) {
+        drag = null;
+        if (detailTimer && !chartFrame) renderWindowDetails();
+      }
+    });
+    syncWindowControls("all");
+  }
+
+
   // ===== 2. Main Linked Charts =====
   function selectedDateMarkerShape(c) {
-    if (!state.highlightSelectedDate || !state.selectedDate) return [];
+    if (!state.highlightSelectedDate || !state.selectedDate ||
+        state.selectedDate < DATES[state.lo] || state.selectedDate > DATES[state.hi]) return [];
     return [{
       type: "line", xref: "x", yref: "paper",
       x0: state.selectedDate, x1: state.selectedDate, y0: 0, y1: 1,
       line: { color: c.accent, width: 1.5, dash: "dot" },
     }];
+  }
+
+  // Edge before trading day i. Neighbours share the same midpoint across
+  // weekends and holidays; the visible axis keeps its half-day outer padding.
+  function windowBoundary(i) {
+    const halfDay = 12 * 60 * 60 * 1000;
+    let time;
+    if (i <= state.lo) time = tradingTimes[state.lo] - halfDay;
+    else if (i > state.hi) time = tradingTimes[state.hi] + halfDay;
+    else time = (tradingTimes[i - 1] + tradingTimes[i]) / 2;
+    return new Date(time).toISOString().slice(0, 19);
   }
 
   function stateBandShapes() {
@@ -1549,140 +1845,150 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
           bull: dark ? "rgba(239,68,68,0.09)" : "rgba(239,68,68,0.07)",
           bear: dark ? "rgba(59,130,246,0.10)" : "rgba(59,130,246,0.07)",
         };
-    return bands.map(b => ({
-      type: "rect", xref: "x", yref: "paper",
-      x0: b.start, x1: b.end, y0: 0, y1: 1,
-      fillcolor: palette[b.label] || "rgba(148,163,184,0.08)",
-      line: { width: 0 },
-      layer: "below",
-    }));
+    const shapes = [];
+    for (const b of bands) {
+      const first = DATE_IDX.get(b.start), last = DATE_IDX.get(b.end);
+      if (first == null || last == null || last < state.lo || first > state.hi) continue;
+      // Both endpoints in the report are inclusive, even for a one-day regime.
+      shapes.push({
+        type: "rect", xref: "x", yref: "paper",
+        x0: windowBoundary(first), x1: windowBoundary(last + 1), y0: 0, y1: 1,
+        fillcolor: palette[b.label] || "rgba(148,163,184,0.08)",
+        line: { width: 0 },
+        layer: "below",
+      });
+    }
+    return shapes;
+  }
+
+  function windowAxis(c, main = false) {
+    const span = state.hi - state.lo;
+    const count = Math.min(span + 1, window.innerWidth < 720 ? 3 : (main ? 8 : 5));
+    const ticks = Array.from({length: count}, (_, i) => DATES[state.lo + Math.round(span * i / Math.max(1, count - 1))]);
+    return {
+      type: "date", gridcolor: c.grid, autorange: false,
+      range: [windowBoundary(state.lo), windowBoundary(state.hi + 1)], hoverformat: "%Y-%m-%d",
+      tickmode: "array", tickvals: ticks, tickformat: "%Y-%m-%d",
+      tickfont: {size: 11, color: c.muted}, tickangle: 0, automargin: true,
+    };
   }
 
   function renderEquityChart() {
     if (!hasPlotly()) return;
     const c = themeColors();
+    const w = currentWindow;
     const isPct = state.equityMode === "pct";
-    const useLog = !isPct && state.logY;
+    const raw = state.equityMode === "value";
+    const useLog = raw && state.logY;
+    const mode = w.dates.length === 1 ? "markers" : "lines";
     const traces = [];
 
-    if (isPct) {
+    function series(name, values, color, dash, width, hover, other) {
       traces.push({
-        x: DATES, y: D.returns_pct, type: "scatter", mode: "lines", name: "策略收益 (%)",
-        line: { color: c.accent, width: 2.3 },
-        hovertemplate: "策略收益: %{y:+.2f}%<extra></extra>",
-      });
-      if (M.has_benchmark) {
-        traces.push({
-          x: DATES, y: D.benchmark_returns_pct, type: "scatter", mode: "lines", name: `Benchmark(${M.benchmark})`,
-          line: { color: c.bench, width: 1.8, dash: "dot" },
-          hovertemplate: "基准收益: %{y:+.2f}%<extra></extra>",
-        });
-        traces.push({
-          x: DATES, y: D.excess_returns_pct, type: "scatter", mode: "lines", name: "累计超额收益 (%)",
-          line: { color: c.excess, width: 1.8, dash: "dashdot" },
-          hovertemplate: "超额收益: %{y:+.2f}%<extra></extra>",
-        });
-      }
-    } else {
-      traces.push({
-        x: DATES, y: D.total_value, type: "scatter", mode: "lines", name: "总资产",
-        line: { color: c.accent, width: 2.3 },
-        hovertemplate: "总资产: ¥%{y:,.2f}<extra></extra>",
-      });
-      if (M.has_benchmark) {
-        traces.push({
-          x: DATES, y: D.benchmark_value, type: "scatter", mode: "lines", name: `Benchmark(${M.benchmark})`,
-          line: { color: c.bench, width: 1.8, dash: "dot" },
-          hovertemplate: "基准资产: ¥%{y:,.2f}<extra></extra>",
-        });
-        if (!useLog) {
-          traces.push({
-            x: DATES, y: D.excess_asset_value, type: "scatter", mode: "lines", name: "超额资产 (元)",
-            line: { color: c.excess, width: 1.7, dash: "dot" },
-            hovertemplate: "超额资产: ¥%{y:,.2f}<extra></extra>",
-          });
-        }
-      }
-      traces.push({
-        x: DATES, y: DATES.map(() => M.initial_cash), type: "scatter", mode: "lines", name: "初始资金",
-        line: { color: c.pos, width: 1.2, dash: "dash" },
-        hoverinfo: "skip",
+        x: w.dates, y: values, type: "scatter", mode, name,
+        line: {color, width, dash}, marker: {color},
+        customdata: other, hovertemplate: hover + "<extra></extra>",
       });
     }
+    if (raw) {
+      series("总资产", w.values, c.accent, "solid", 2.3, "总资产 ¥%{y:,.2f}");
+      if (M.has_benchmark) {
+        series("基准资产", w.benchmark, c.bench, "dot", 2, "基准资产 ¥%{y:,.2f}");
+        if (!useLog) series("超额资产 (元)", w.slice(D.excess_asset_value), c.excess, "dashdot", 1.7, "超额资产 ¥%{y:,.2f}");
+      }
+      series("初始资金", w.dates.map(() => M.initial_cash), c.pos, "dash", 1.2, "初始资金 ¥%{y:,.2f}");
+    } else {
+      function returnsLine(name, values, color, dash, width, unit = "%") {
+        const rate = (isPct ? "%{y:.2f}" : "%{customdata:.2f}") + unit;
+        const amount = (isPct ? "%{customdata:,.2f}" : "%{y:,.2f}") + " 元";
+        series(name, isPct ? values.pct : values.amount, color, dash, width,
+          name + "  " + (isPct ? rate + " · " + amount : amount + " · " + rate),
+          isPct ? values.amount : values.pct);
+      }
+      returnsLine("策略", w.strategy, c.accent, "solid", 2.4);
+      if (M.has_benchmark) {
+        returnsLine("基准", w.bench, c.bench, "solid", 1.9);
+        returnsLine("超额", w.excess, c.excess, "dash", 1.7, " 个百分点");
+      }
+    }
 
-    const ddMin = D.drawdown_pct.length ? Math.min(...D.drawdown_pct) : -1;
+    const ddMin = w.drops.length ? w.drops[0].dd_pct : 0;
     traces.push({
-      x: DATES, y: D.drawdown_pct, type: "scatter", mode: "lines", name: "回撤 (%)",
+      x: w.dates, y: w.drawdown, type: "scatter", mode, name: "回撤 (%)",
       yaxis: "y2",
       line: { color: c.ddLine, width: 1.4 },
       fill: "tozeroy",
       fillcolor: c.ddFill,
-      hovertemplate: "动态回撤: %{y:.2f}%<extra></extra>",
+      hovertemplate: "区间回撤 %{y:.2f}%<extra></extra>",
     });
 
     const shapes = [...stateBandShapes(), ...selectedDateMarkerShape(c)];
     const annotations = [];
     if (state.showDdAnn) {
-      (DATA.drawdowns || []).forEach((dd, idx) => {
-        const isFocused = state.activeDdRank === dd.rank;
+      const focused = (DATA.drawdowns || []).find(dd => dd.rank === state.activeDdRank);
+      const maxLabels = Math.min(5, Math.ceil(w.dates.length / 90), window.innerWidth < 720 ? 1 : 5);
+      w.drops.slice(0, maxLabels).forEach((dd, idx) => {
+        const isFocused = focused && dd.end === focused.end;
         shapes.push({
           type: "rect", xref: "x", yref: "paper",
-          x0: dd.start, x1: dd.end, y0: 0, y1: 1,
+          x0: dd.start, x1: dd.end, y0: 0, y1: 0.22,
           fillcolor: isFocused ? "rgba(220,38,38,0.28)" : c.ddRect,
           line: { width: isFocused ? 1.5 : 0, color: c.ddLine },
           layer: "below",
         });
         annotations.push({
           x: dd.end, y: dd.dd_pct, yref: "y2",
-          text: `#${dd.rank} ${Math.abs(dd.dd_pct).toFixed(1)}%`,
+          text: `#${idx + 1} ${dd.dd_pct.toFixed(1)}%`,
           showarrow: true, arrowhead: 2, arrowsize: 0.8, arrowcolor: c.ddLine,
-          ax: (idx % 2 === 0 ? -18 : 18), ay: -24 - (idx % 3) * 16,
+          ax: DATE_IDX.get(dd.end) > (state.lo + state.hi) / 2 ? -30 : 30, ay: -22 - (idx % 2) * 12,
           font: { size: 10, color: c.ddLine },
           bgcolor: c.paper, bordercolor: c.ddLine, borderwidth: 1, borderpad: 2,
         });
       });
     }
 
-    const yaxisLeftTitle = isPct ? "收益率 (%)" : SCHEMA.equity_axis_left.title.text;
+    const yaxisLeftTitle = raw ? SCHEMA.equity_axis_left.title.text : (isPct ? "区间收益率 (%)" : "区间收益 (元)");
     const layout = baseLayout(c, {
       hovermode: "x unified",
-      legend: { orientation: "h", x: 0, y: 1.07, bgcolor: "rgba(0,0,0,0)" },
+      legend: { orientation: "h", x: 0, y: 1.03, yanchor: "bottom", bgcolor: "rgba(0,0,0,0)", uirevision: state.equityMode },
       xaxis: {
-        gridcolor: c.grid,
+        ...windowAxis(c, true), anchor: "y2",
         showspikes: true, spikemode: "across", spikethickness: 1, spikecolor: c.muted,
-        range: state.activeRange || undefined,
       },
       yaxis: {
         title: { text: yaxisLeftTitle },
+        domain: [0.32, 1], automargin: true,
         gridcolor: c.grid,
         type: useLog ? "log" : "linear",
-        separatethousands: true,
+        separatethousands: true, fixedrange: true, zerolinecolor: c.muted,
       },
       yaxis2: {
         title: { text: SCHEMA.equity_axis_right.title.text, font: { color: c.ddLine } },
         tickfont: { color: c.ddLine },
-        overlaying: "y", side: "right",
+        domain: [0, 0.22], side: "left", nticks: 3, zerolinecolor: c.grid,
         range: [Math.min(ddMin * 1.15, -1.0), 0],
-        showgrid: false,
+        fixedrange: true, showgrid: false,
       },
       shapes,
       annotations,
-      margin: { l: 74, r: 64, t: 36, b: 36 },
+      margin: { l: window.innerWidth < 720 ? 48 : 70, r: 36, t: window.innerWidth < 720 ? 60 : 36, b: 34 },
     });
 
     const el = document.getElementById("chart-equity");
-    Plotly.react(el, traces, layout, { responsive: true, displaylogo: false });
+    Plotly.react(el, traces, layout, linkedChartOptions);
     bindDateClick(el);
-    bindZoomSync(el, ["chart-position", "chart-activity"]);
+    bindWindowZoom(el);
   }
 
   function renderPositionChart() {
     if (!hasPlotly()) return;
     const c = themeColors();
     const tr = ATTR.timing_regime || {};
+    const {dates, slice} = currentWindow;
+    const mode = dates.length === 1 ? "markers" : "lines";
     const traces = [
       {
-        x: DATES, y: D.position_ratio, type: "scatter", mode: "lines", name: "实际仓位 (%)",
+        x: dates, y: slice(D.position_ratio), type: "scatter", mode, name: "实际仓位 (%)",
         line: { color: c.accent, width: 1.8 },
         fill: "tozeroy",
         fillcolor: state.theme === "dark" ? "rgba(96,165,250,0.16)" : "rgba(37,99,235,0.12)",
@@ -1691,15 +1997,15 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     ];
     if (tr.has_dynamic_pos && tr.target_mults && tr.target_mults.length === DATES.length) {
       traces.push({
-        x: DATES, y: tr.target_mults.map(v => v != null ? +(v * 100).toFixed(1) : null),
-        type: "scatter", mode: "lines", name: "目标仓位乘数 (%)",
+        x: dates, y: slice(tr.target_mults).map(v => v != null ? +(v * 100).toFixed(1) : null),
+        type: "scatter", mode, name: "目标仓位乘数 (%)",
         line: { color: c.pos, width: 1.4, dash: "dash", shape: "hv" },
         hovertemplate: "目标乘数: %{y:.1f}%<extra></extra>",
       });
     }
     if (M.has_positions) {
       traces.push({
-        x: DATES, y: D.holding_count, type: "scatter", mode: "lines", name: "持仓只数",
+        x: dates, y: slice(D.holding_count), type: "scatter", mode, name: "持仓只数",
         yaxis: "y2",
         line: { color: c.bench, width: 1.3, shape: "hv" },
         hovertemplate: "持仓只数: %{y} 只<extra></extra>",
@@ -1708,40 +2014,41 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     const layout = baseLayout(c, {
       hovermode: "x unified",
       legend: { orientation: "h", x: 0, y: 1.13 },
-      xaxis: { gridcolor: c.grid, range: state.activeRange || undefined },
-      yaxis: { title: { text: "仓位 (%)" }, range: [0, 105], gridcolor: c.grid },
-      yaxis2: M.has_positions ? { title: { text: "持仓数" }, overlaying: "y", side: "right", showgrid: false, rangemode: "tozero" } : undefined,
+      xaxis: windowAxis(c),
+      yaxis: { title: { text: "仓位 (%)" }, range: [0, 105], fixedrange: true, gridcolor: c.grid },
+      yaxis2: M.has_positions ? { title: { text: "持仓数" }, overlaying: "y", side: "right", showgrid: false, rangemode: "tozero", fixedrange: true } : undefined,
       shapes: [...stateBandShapes(), ...selectedDateMarkerShape(c)],
       margin: { l: 56, r: 52, t: 28, b: 34 },
     });
     const el = document.getElementById("chart-position");
-    Plotly.react(el, traces, layout, { responsive: true, displaylogo: false });
+    Plotly.react(el, traces, layout, linkedChartOptions);
     bindDateClick(el);
-    bindZoomSync(el, ["chart-equity", "chart-activity"]);
+    bindWindowZoom(el);
   }
 
   function renderActivityChart() {
     if (!hasPlotly()) return;
     const c = themeColors();
+    const {dates, slice} = currentWindow;
     const traces = state.activityMode === "count"
       ? [
-          { x: DATES, y: D.buy_count, type: "bar", name: "买入笔数", marker: { color: c.pos }, hovertemplate: "买入: %{y} 笔<extra></extra>" },
-          { x: DATES, y: D.sell_count, type: "bar", name: "卖出笔数", marker: { color: c.neg }, hovertemplate: "卖出: %{y} 笔<extra></extra>" },
+          { x: dates, y: slice(D.buy_count), type: "bar", name: "买入笔数", marker: { color: c.pos }, hovertemplate: "买入: %{y} 笔<extra></extra>" },
+          { x: dates, y: slice(D.sell_count), type: "bar", name: "卖出笔数", marker: { color: c.neg }, hovertemplate: "卖出: %{y} 笔<extra></extra>" },
         ]
       : [
-          { x: DATES, y: D.turnover.map(v => +(v / 1e4).toFixed(2)), type: "bar", name: "成交额 (万元)", marker: { color: c.accent }, hovertemplate: "成交额: ¥%{y:,.2f} 万<extra></extra>" },
+          { x: dates, y: slice(D.turnover).map(v => +(v / 1e4).toFixed(2)), type: "bar", name: "成交额 (万元)", marker: { color: c.accent }, hovertemplate: "成交额: ¥%{y:,.2f} 万<extra></extra>" },
         ];
     const layout = baseLayout(c, {
       barmode: "stack", hovermode: "x unified", legend: { orientation: "h", x: 0, y: 1.13 },
-      xaxis: { gridcolor: c.grid, range: state.activeRange || undefined },
-      yaxis: { title: { text: state.activityMode === "count" ? "成交笔数" : "成交额 (万元)" }, gridcolor: c.grid },
+      xaxis: windowAxis(c),
+      yaxis: { title: { text: state.activityMode === "count" ? "成交笔数" : "成交额 (万元)" }, fixedrange: true, gridcolor: c.grid },
       shapes: selectedDateMarkerShape(c),
       margin: { l: 56, r: 24, t: 28, b: 34 },
     });
     const el = document.getElementById("chart-activity");
-    Plotly.react(el, traces, layout, { responsive: true, displaylogo: false });
+    Plotly.react(el, traces, layout, linkedChartOptions);
     bindDateClick(el);
-    bindZoomSync(el, ["chart-equity", "chart-position"]);
+    bindWindowZoom(el);
   }
 
   // ===== 3. Returns & Native Calendar =====
@@ -2624,47 +2931,50 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
   function bindDateClick(el) {
     if (el._dateClickBound) return;
     el._dateClickBound = true;
+    let clickTimer;
     el.on("plotly_click", ev => {
       if (!ev || !ev.points || !ev.points.length) return;
       const d = String(ev.points[0].x).slice(0, 10);
-      if (DATE_IDX.has(d)) selectDay(d, true);
+      clearTimeout(clickTimer);
+      if (ev.event && ev.event.detail > 1) return;
+      if (DATE_IDX.has(d)) clickTimer = setTimeout(() => selectDay(d, true), 320);
     });
+    el.on("plotly_doubleclick", () => clearTimeout(clickTimer));
   }
-  function bindZoomSync(srcEl, targetIds) {
-    if (srcEl._zoomSyncBound) return;
-    srcEl._zoomSyncBound = true;
-    srcEl.on("plotly_relayout", ev => {
-      if (state.syncingZoom || !ev) return;
-      let update = null;
-      if (ev["xaxis.autorange"]) {
-        state.activeRange = null; state.activeDdRank = null;
-        update = { "xaxis.autorange": true }; syncResetZoomUi();
-      } else if (ev["xaxis.range[0]"] && ev["xaxis.range[1]"]) {
-        state.activeRange = [String(ev["xaxis.range[0]"]).slice(0, 10), String(ev["xaxis.range[1]"]).slice(0, 10)];
-        update = { "xaxis.range": state.activeRange }; syncResetZoomUi();
+  const linkedChartOptions = { responsive: true, displaylogo: false, doubleClick: "autosize" };
+  function bindWindowZoom(el) {
+    if (el._windowZoomBound) return;
+    el._windowZoomBound = true;
+    el.on("plotly_relayout", ev => {
+      if (!ev || !DATES.length) return;
+      if (ev["xaxis.autorange"]) { applyRangePreset("all"); return; }
+      const bounds = ev["xaxis.range"] || [ev["xaxis.range[0]"], ev["xaxis.range[1]"]];
+      if (bounds.some(b => b == null)) return;
+      // Plotly supplies local wall-clock labels without an offset. Match them to ISO trading dates.
+      const times = bounds.map(value => {
+        if (typeof value === "number") return value;
+        const date = String(value).replace(" ", "T");
+        return Date.parse(date.length > 10 && !date.endsWith("Z") ? date + "Z" : date);
+      });
+      if (!times.every(Number.isFinite)) return;
+      const start = Math.min(...times), end = Math.max(...times);
+      let lo = tradingTimes.findIndex(t => t >= start);
+      let hi = tradingTimes.length - 1;
+      while (hi >= 0 && tradingTimes[hi] > end) hi--;
+      if (lo < 0 || lo > hi) { // Zoomed into a weekend or outside the data.
+        const middle = (start + end) / 2;
+        lo = hi = tradingTimes.reduce((best, t, i) =>
+          Math.abs(t - middle) < Math.abs(tradingTimes[best] - middle) ? i : best, 0);
       }
-      if (!update) return;
-      state.syncingZoom = true;
-      Promise.all(targetIds.map(id => {
-        const t = document.getElementById(id);
-        return (t && t.data) ? Plotly.relayout(t, update) : Promise.resolve();
-      })).finally(() => { state.syncingZoom = false; });
+      setWindow(lo, hi);
     });
   }
-  function syncResetZoomUi() {
-    const btn = document.getElementById("reset-zoom-btn");
-    if (btn) btn.style.display = state.activeRange ? "inline-flex" : "none";
-    document.querySelectorAll(".dd-chip").forEach(ch => ch.classList.toggle("active", Number(ch.dataset.ddRank) === state.activeDdRank));
-  }
-  function setCustomRange(rangeArr, ddRank) {
-    state.activeRange = rangeArr; state.activeDdRank = ddRank;
-    document.querySelectorAll("#range-presets .seg-btn").forEach(b => b.classList.toggle("active", !rangeArr && b.dataset.range === "all"));
-    syncResetZoomUi(); renderEquityChart(); renderPositionChart(); renderActivityChart();
+  function setCustomRange(range, ddRank, preset = null) {
+    if (!range) setWindow(0, DATES.length - 1, "all");
+    else setWindow(DATE_IDX.get(range[0]), DATE_IDX.get(range[1]), preset, ddRank);
   }
   function applyRangePreset(presetId) {
-    state.activeRange = computeRangeBounds(presetId); state.activeDdRank = null;
-    document.querySelectorAll("#range-presets .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.range === presetId));
-    syncResetZoomUi(); renderEquityChart(); renderPositionChart(); renderActivityChart();
+    setCustomRange(computeRangeBounds(presetId), null, presetId);
   }
 
   function getNavigableDates() { return state.onlyTradedDays ? DATES.filter(d => TRADES_BY_DATE.has(d)) : DATES; }
@@ -3173,6 +3483,9 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
   }
 
   function setupEvents() {
+    window.matchMedia("(max-width: 719px)").addEventListener("change", () => {
+      renderEquityChart(); renderPositionChart(); renderActivityChart();
+    });
     document.getElementById("theme-toggle").addEventListener("click", () => {
       state.theme = state.theme === "light" ? "dark" : "light";
       document.documentElement.setAttribute("data-theme", state.theme);
@@ -3186,7 +3499,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
       if (!btn) return;
       state.equityMode = btn.dataset.mode;
       document.querySelectorAll("#equity-mode-group .seg-btn").forEach(b => b.classList.toggle("active", b === btn));
-      document.getElementById("toggle-log-y").disabled = state.equityMode === "pct";
+      document.getElementById("toggle-log-y").parentElement.style.display = state.equityMode === "value" ? "" : "none";
       renderEquityChart();
     });
     document.getElementById("bg-band-select").addEventListener("change", ev => {
@@ -3395,6 +3708,8 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
   }
 
   function renderAllCharts() {
+    renderWindowPreview();
+    renderWindowSummary();
     if (!hasPlotly()) {
       document.getElementById("cdn-warning").style.display = "block";
       return;
@@ -3408,6 +3723,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
 
   renderOverview();
   renderRangePresets();
+  setupWindowControls();
   renderPeriodPresets();
   renderDailyCalendar();
   setupCalendarEvents();
@@ -3508,7 +3824,8 @@ def build_interactive_html_report(
     excess_ret_series = benchmark_ctx.get("excess_returns_pct")
     has_benchmark = bench_val_series is not None
     if has_benchmark:
-        bench_vals_list = [_safe_float(v, 2) for v in bench_val_series.tolist()]
+        # Keep the original value until both endpoints have been subtracted.
+        bench_vals_list = [_safe_float(v) for v in bench_val_series.tolist()]
         bench_ret_list = [_safe_float(v, 2) for v in bench_ret_series.tolist()] if bench_ret_series is not None else []
         excess_ret_list = [_safe_float(v, 2) for v in excess_ret_series.tolist()] if excess_ret_series is not None else []
         excess_asset_series = total_vals - pd.to_numeric(bench_val_series, errors="coerce")
@@ -3758,7 +4075,7 @@ def build_interactive_html_report(
         "metrics_map": {m["key"]: m for m in metrics_list},
         "daily": {
             "dates": dates,
-            "total_value": [_safe_float(v, 2) for v in total_vals.tolist()],
+            "total_value": [_safe_float(v) for v in total_vals.tolist()],
             "cash": [_safe_float(v, 2) for v in cash_vals.tolist()],
             "positions_value": [_safe_float(v, 2) for v in pos_vals.tolist()],
             "position_ratio": [_safe_float(v, 2) for v in pos_ratio.tolist()],
@@ -3792,6 +4109,16 @@ def build_interactive_html_report(
         "industries": compact_industries,
     }
 
+    html_doc = _render_report_html(report_payload)
+    if output_file:
+        with open(output_file, "w", encoding="utf-8") as fp:
+            fp.write(html_doc)
+    return html_doc
+
+
+def _render_report_html(report_payload: Dict[str, Any]) -> str:
+    """Render an existing report payload without reconstructing trades or metrics."""
+    meta = report_payload["meta"]
     chart_schema = {
         "equity_axis_left": {"title": {"text": "资产 / 超额资产 (元)"}},
         "equity_axis_right": {"title": {"text": "回撤 (%)"}},
@@ -3799,24 +4126,24 @@ def build_interactive_html_report(
     }
 
     extra_badges = []
-    if run_manifest.get("price_basis"):
-        basis_label = "后复权 (post)" if run_manifest["price_basis"] == "post" else str(run_manifest["price_basis"])
+    if meta.get("price_basis"):
+        basis_label = "后复权 (post)" if meta["price_basis"] == "post" else str(meta["price_basis"])
         extra_badges.append(f"<span class='chip chip-info'>口径: {html_lib.escape(basis_label)}</span>")
-    if run_manifest.get("intraday_source"):
-        extra_badges.append(f"<span class='chip'>盘中: {html_lib.escape(str(run_manifest['intraday_source']))}</span>")
+    if meta.get("intraday_source"):
+        extra_badges.append(f"<span class='chip'>盘中: {html_lib.escape(str(meta['intraday_source']))}</span>")
 
     replacements = {
-        "__TITLE__": html_lib.escape(display_title),
-        "__FULL_PATH__": html_lib.escape(raw_title),
-        "__DATE_RANGE__": html_lib.escape(date_range),
-        "__BENCHMARK__": html_lib.escape(benchmark_code),
-        "__TRADING_DAYS__": f"{len(dates):,}",
-        "__TRADE_COUNT__": f"{len(norm_trades):,}",
+        "__TITLE__": html_lib.escape(meta["title"]),
+        "__FULL_PATH__": html_lib.escape(meta["full_path"]),
+        "__DATE_RANGE__": html_lib.escape(meta["date_range"]),
+        "__BENCHMARK__": html_lib.escape(meta["benchmark"]),
+        "__TRADING_DAYS__": f"{meta['trading_days']:,}",
+        "__TRADE_COUNT__": f"{meta['trade_count']:,}",
         "__EXTRA_BADGES__": "".join(extra_badges),
-        "__RUN_STARTED__": html_lib.escape(run_started_at),
-        "__RUN_FINISHED__": html_lib.escape(run_finished_at),
-        "__RUNTIME_TEXT__": html_lib.escape(runtime_text),
-        "__METRICS_COUNT__": str(len(metrics_list)),
+        "__RUN_STARTED__": html_lib.escape(meta["run_started_at"]),
+        "__RUN_FINISHED__": html_lib.escape(meta["run_finished_at"]),
+        "__RUNTIME_TEXT__": html_lib.escape(meta["runtime_text"]),
+        "__METRICS_COUNT__": str(len(report_payload["metrics"])),
         "__PLOTLY_CDN_URL__": PLOTLY_CDN_URL,
         "__PLOTLY_CDN_INTEGRITY__": PLOTLY_CDN_INTEGRITY,
         "__PAYLOAD_JSON__": _safe_json_for_script(report_payload),
@@ -3826,8 +4153,4 @@ def build_interactive_html_report(
     html_doc = _HTML_TEMPLATE
     for placeholder, replacement in replacements.items():
         html_doc = html_doc.replace(placeholder, replacement)
-
-    if output_file:
-        with open(output_file, "w", encoding="utf-8") as fp:
-            fp.write(html_doc)
     return html_doc

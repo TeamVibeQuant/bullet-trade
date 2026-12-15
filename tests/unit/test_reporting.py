@@ -3,7 +3,9 @@
 """
 
 import json
+import re
 import shutil
+import subprocess
 from pathlib import Path
 
 import pandas as pd
@@ -170,8 +172,94 @@ def test_analysis_resample_aliases_work_across_supported_pandas_versions():
     assert monthly.round(4).tolist() == [0.01, 0.02, -0.01]
 
 
+def test_window_controls_preserve_original_metrics_and_precision(tmp_path):
+    results_dir = _prepare_results_dir(tmp_path)
+    results = load_results_from_directory(str(results_dir))
+    daily = results["daily_records"]
+    daily.loc[daily.index[1], "benchmark_value"] = 101000.004
+    html = generate_html_report(results=results)
+    for name in ("window-start", "window-end"):
+        assert f'id="{name}" type="range"' in html
+    assert 'data-mode="pnl"' in html
+    assert 'data-mode="pct"' in html
+    payload = json.loads(re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html, re.S)[1])
+    assert payload["daily"]["benchmark_value"][1] == pytest.approx(101000.004, abs=1e-8)
+    assert payload["daily"]["returns_pct"] == [0.0, 1.0, 2.5]
+    assert payload["metrics_map"]["策略收益"]["value"] == pytest.approx(2.5)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js is needed to execute the report's JavaScript")
+def test_report_window_rebases_both_curves_and_drawdown(tmp_path):
+    html = generate_html_report(results_dir=str(_prepare_results_dir(tmp_path)))
+    # Exercise the very same JavaScript used for sliders, date inputs and Plotly zoom.
+    js = html[html.index("function windowReturns("):html.index("let currentWindow =")]
+    program = js + """
+    const daily = {
+      dates: ["2024-04-01", "2024-04-02", "2024-04-03", "2024-04-08"],
+      total_value: [250, 120, 150, 135],
+      benchmark_value: [130, 80, 72, 88],
+    };
+    const original = JSON.stringify(daily);
+    const middle = windowComparison(daily, 1, 3);
+    const single = windowComparison(daily, 2, 2);
+    const full = windowComparison(daily, 0, 3);
+    const missing = windowComparison({...daily, benchmark_value: []}, 0, 1);
+    console.log(JSON.stringify({middle, single, full, missing,
+      invalid: windowReturns([0, 1, null]), unchanged: JSON.stringify(daily) === original}));
+    """
+    data = json.loads(subprocess.check_output(["node", "-e", program], text=True))
+    selected = data["middle"]
+    assert selected["strategy"]["amount"] == [0, 30, 15]
+    assert selected["strategy"]["pct"] == pytest.approx([0, 25, 12.5])
+    assert selected["bench"]["amount"] == [0, -8, 8]
+    assert selected["bench"]["pct"] == pytest.approx([0, -10, 10])
+    assert selected["excess"]["amount"] == [0, 38, 7]
+    assert selected["excess"]["pct"] == pytest.approx([0, 35, 2.5])
+    assert selected["drawdown"] == pytest.approx([0, 0, -10])
+    assert selected["drops"][0]["start"] == "2024-04-03"
+    for key in ("strategy", "bench", "excess"):
+        assert data["single"][key] == {"amount": [0], "pct": [0]}
+    assert data["full"]["strategy"]["pct"] == pytest.approx([0, -52, -40, -46])
+    assert data["missing"]["excess"]["pct"] == [None, None]
+    assert data["invalid"]["pct"] == [None, None, None]
+    assert data["unchanged"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js is needed to execute the report's JavaScript")
+def test_report_state_bands_cover_single_days_and_session_gaps(tmp_path):
+    html = generate_html_report(results_dir=str(_prepare_results_dir(tmp_path)))
+    js = html[html.index("function windowBoundary("):html.index("function renderEquityChart(")]
+    program = js + """
+    const DATES = ["2026-02-12", "2026-02-13", "2026-02-24", "2026-02-25", "2026-02-26"];
+    const DATE_IDX = new Map(DATES.map((d, i) => [d, i]));
+    const tradingTimes = DATES.map(d => Date.parse(d));
+    const state = {lo: 0, hi: 4, bgBand: "regime"};
+    const window = {innerWidth: 1200};
+    const ATTR = {timing_regime: {log_available: true, regime_bands: [
+      {start: DATES[0], end: DATES[1], label: "bull"},
+      {start: DATES[2], end: DATES[2], label: "bear"},
+      {start: DATES[3], end: DATES[4], label: "bull"},
+    ]}};
+    function view(lo, hi) {
+      state.lo = lo; state.hi = hi;
+      return {axis: windowAxis({}).range, shapes: stateBandShapes()};
+    }
+    console.log(JSON.stringify([view(0, 4), view(1, 3), view(2, 2), view(4, 4)]));
+    """
+    views = json.loads(subprocess.check_output(["node", "-e", program], text=True))
+    for view, count in zip(views, [3, 3, 1, 1]):
+        shapes = view["shapes"]
+        assert len(shapes) == count
+        assert [shapes[0]["x0"], shapes[-1]["x1"]] == view["axis"]
+        assert all(s["x0"] < s["x1"] for s in shapes)
+        assert all(a["x1"] == b["x0"] for a, b in zip(shapes, shapes[1:]))
+    assert views[0]["shapes"][1]["x0"] == "2026-02-18T12:00:00"
+    assert views[0]["shapes"][1]["x1"] == "2026-02-24T12:00:00"
+    assert views[2]["axis"] == ["2026-02-23T12:00:00", "2026-02-24T12:00:00"]
+    assert views[2]["shapes"][0]["fillcolor"] != views[3]["shapes"][0]["fillcolor"]
+
+
 def test_interactive_html_report_payload_compounding_and_linked_views(tmp_path):
-    import re
 
     results_dir = _prepare_results_dir(tmp_path)
     pd.DataFrame(
@@ -255,7 +343,6 @@ def test_interactive_html_report_payload_compounding_and_linked_views(tmp_path):
 
 
 def test_attribution_parses_regime_and_dynamic_position_log(tmp_path):
-    import re
 
     results_dir = _prepare_results_dir(tmp_path)
     (results_dir / "backtest.log").write_text(
