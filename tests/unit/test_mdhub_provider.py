@@ -1,4 +1,4 @@
-"""Offline integration checks for adjusted accounting and five-minute clock boundaries."""
+"""Offline integration checks for adjusted accounting and intraday clock boundaries."""
 from datetime import datetime as DateTime
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -81,6 +81,91 @@ def test_minute_alias_does_not_invent_or_look_ahead(local_provider):
     assert bars.close.tolist() == [108, 112]
 
 
+def write_open10(provider):
+    path = provider.root / "price/1m_open10/2024-01-03.parquet"
+    path.parent.mkdir(exist_ok=True)
+    # Deliberately distinct from both the daily open and the 09:35/09:40 5m bars.
+    frame = pd.DataFrame(dict(time=pd.date_range("2024-01-03 09:31", periods=10, freq="min"),
+                              code="600000.XSHG", open=110, close=range(121, 131), high=131, low=109,
+                              volume=100, money=12000, high_limit=200, low_limit=50, paused=0))
+    frame.iloc[::-1].to_parquet(path, index=False)
+    return path
+
+
+@pytest.mark.parametrize("clock,price", [
+    ("09:29", 108), ("09:30:59", 110), ("09:31", 121), ("09:34:59", 124),
+    ("09:35", 125), ("09:36", 126), ("09:40", 130), ("09:41", 115), ("15:00", 118),
+])
+def test_open10_current_data_and_matching(local_provider, clock, price):
+    write_open10(local_provider)
+    now = DateTime.fromisoformat("2024-01-03 " + clock)
+    set_option("backtest_price_fq", "post")
+    api.set_current_context(Context(Portfolio(), now))
+    assert api.get_current_data()["600000.XSHG"].last_price == price
+    assert BacktestEngine()._resolve_base_exec_price("600000.XSHG", now, "post") == price
+    for fq in ("pre", None):
+        quote = local_provider.get_backtest_current("600000.SH", now, fq=fq)
+        divisor = 2 if fq is None and clock == "09:29" else 4
+        assert quote == dict(last_price=price / divisor, high_limit=50, low_limit=12.5, paused=False)
+
+
+def test_open10_history_keeps_real_timestamps_and_native_5m(local_provider):
+    write_open10(local_provider)
+    p = local_provider
+    kwargs = dict(security="600000.SH", fields=["close", "volume"], fq="post")
+    before = p.get_price(**kwargs, frequency="minute", end_date="2024-01-03 09:32", count=3)
+    assert before.close.tolist() == [108, 121, 122]
+    assert before.index[-1] == pd.Timestamp("2024-01-03 09:32")
+    window = dict(start_date="2024-01-03 09:34", end_date="2024-01-03 15:00")
+    bars = p.get_price(**kwargs, **window, frequency="min")
+    assert bars.index.is_unique
+    assert bars.close.tolist() == [124, 125, 126, 127, 128, 129, 130, 118]
+    assert bars.volume.tolist() == [100] * 7 + [1000]
+    assert p.get_price(**kwargs, **window, frequency="5m").close.tolist() == [112, 115, 118]
+
+
+def test_open10_cache_isolated_from_5m_and_new_backfill(local_provider):
+    kwargs = dict(security="600000.SH", end_date="2024-01-03 09:36", count=1, fq="post")
+    old = cached_provider(local_provider, ["600000.SH"])
+    assert old.get_price(**kwargs, frequency="1m").close.iloc[0] == 112
+    write_open10(local_provider)
+    assert old.get_backtest_current("600000.SH", kwargs["end_date"])["last_price"] == 112
+    assert old.cache_manifest()["open10_dates"] == []
+    new = cached_provider(local_provider, ["600000.SH"])
+    assert new.get_price(**kwargs, frequency="1m").close.iloc[0] == 126
+    assert new.io_stats["minute_source_rows"] == 10
+    assert new.cache_manifest()["open10_dates"] == ["2024-01-03"]
+    warm = cached_provider(local_provider, ["600000.SH"])
+    with patch("pandas.read_parquet", side_effect=AssertionError("warm cache reread source")):
+        assert warm.get_price(**kwargs, frequency="5min").close.iloc[0] == 112
+        assert warm.get_price(**kwargs, frequency="1m").close.iloc[0] == 126
+        assert warm.get_backtest_current("600000.SH", kwargs["end_date"])["last_price"] == 126
+
+
+def test_open10_partial_coverage_and_outside_pool(local_provider):
+    add_second_stock(local_provider)
+    path = write_open10(local_provider)
+    frame = pd.read_parquet(path)
+    frame[frame.time.dt.minute != 35].to_parquet(path)
+    p = cached_provider(local_provider, ["600000.SH"])
+    assert p.get_backtest_current("600000.SH", "2024-01-03 09:35")["last_price"] == 112
+    assert p.get_backtest_current("000001.SZ", "2024-01-03 09:34")["last_price"] == 110
+    assert p.get_backtest_current("000001.SZ", "2024-01-03 09:36")["last_price"] == 212
+    bars = p.get_price(["600000.SH", "000001.SZ"], end_date="2024-01-03 09:36", count=2,
+                       frequency="1m", fields=["close"], fq="post", panel=False)
+    assert bars.groupby("code").close.agg(list).to_dict() == {
+        "000001.XSHE": [208, 212], "600000.XSHG": [112, 126]}
+
+
+def test_open10_bad_timestamp_is_not_silently_ignored(local_provider):
+    path = write_open10(local_provider)
+    frame = pd.read_parquet(path)
+    frame.loc[0, "time"] = pd.Timestamp("2024-01-03 09:41")
+    frame.to_parquet(path)
+    with pytest.raises(LocalDataError, match="opening minute"):
+        local_provider.get_backtest_current("600000.SH", "2024-01-03 09:36")
+
+
 def test_frames_calendar_and_metadata(local_provider):
     p = local_provider
     frame = p.get_price(["600000.XSHG", "000300.XSHG"], start_date="2024-01-02",
@@ -150,13 +235,19 @@ def test_index_cache_never_fills_a_missing_day(local_provider):
         p.get_price("000300.XSHG", end_date="2024-01-04", count=2, fq="post")
 
 
-@pytest.mark.parametrize("frequency,security,expected", [("1d", "000300.XSHG", 118),
-                                                       ("1m", "600000.XSHG", 112)])
-def test_session_block_cache_keeps_time_boundary(local_provider, frequency, security, expected):
+@pytest.mark.parametrize("frequency,security,open10,expected", [
+    ("1d", "000300.XSHG", False, 118),
+    ("1m", "600000.XSHG", False, 112),
+    ("1m", "600000.XSHG", True, 129),
+    ("5m", "600000.XSHG", True, 112),
+])
+def test_session_block_cache_keeps_time_boundary(local_provider, frequency, security, open10, expected):
     from bullet_trade.core.exceptions import FutureDataError
     from bullet_trade.data.backtest_session import (
         create_backtest_data_session, set_current_backtest_data_session, reset_current_backtest_data_session,
     )
+    if open10:
+        write_open10(local_provider)
     session = create_backtest_data_session(overrides={"enabled": True, "price_block_cache_enabled": True},
         start_date=pd.Timestamp("2024-01-02"), end_date=pd.Timestamp("2024-01-04"),
         frequency="day", provider_name="mdhub")

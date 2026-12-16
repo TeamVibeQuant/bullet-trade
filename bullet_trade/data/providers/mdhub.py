@@ -1,7 +1,8 @@
 """Offline reader for mdhub's date-partitioned, post-adjusted Parquet data.
 
 No SDK fallback, network access, synthetic one-minute bars or forward filling.
-Minute aliases explicitly mean the available *completed* five-minute bars.
+Minute aliases prefer completed 09:31-09:40 one-minute bars where available.
+Explicit five-minute requests always use the native five-minute partitions.
 """
 
 from collections import Counter, OrderedDict
@@ -35,6 +36,7 @@ class MDHubProvider(DataProvider):
             "MDHUB_DATA_DIR", "/home/shengli/code/mdhub/data")).expanduser().resolve()
         self._daily_cache = OrderedDict()
         self._minute_cache = OrderedDict()
+        self._open10_available = {}
         index_root = self.root / "index_price/daily"
         self._index_codes = frozenset(p.name for p in index_root.iterdir() if p.is_dir()) if index_root.is_dir() else frozenset()
         self._index_tables = {}
@@ -65,6 +67,7 @@ class MDHubProvider(DataProvider):
                      "unavailable", "bytes_read", "bytes_written")
         return dict(candidate_count=None if self._candidate_codes is None else len(self._candidate_codes),
                     candidate_sha256=self._candidate_hash, universe_filter_enabled=self._candidate_codes is not None,
+                    open10_dates=sorted(day for day, available in self._open10_available.items() if available),
                     cache_dir=str(self._persistent_cache.directory) if self._persistent_cache else None,
                     io={key: self.io_stats[key] for key in io_keys},
                     persistent={key: self._persistent_cache.stats[key] for key in disk_keys} if self._persistent_cache else {})
@@ -96,7 +99,7 @@ class MDHubProvider(DataProvider):
 
     def _read(self, relative, minute=False, selection=None):
         cache = self._minute_cache if minute else self._daily_cache
-        view = dict(columns="all", frequency="5m" if minute else "daily_or_metadata",
+        view = dict(columns="all", frequency=relative.parent.name if minute else "daily_or_metadata",
                     price_basis="untransformed_mdhub_source_post", sorted_by="code,time",
                     universe=self._candidate_hash if selection is not None else None)
         key = (str(relative), view["universe"])
@@ -141,19 +144,32 @@ class MDHubProvider(DataProvider):
             frame["time"] = pd.to_datetime(frame["time"])
             if not (frame["time"].dt.normalize() == pd.Timestamp(path.stem)).all():
                 raise LocalDataError(f"mdhub dates do not match partition: {path}")
+            if relative.parent.name == "1m_open10":
+                grid = pd.date_range(f"{path.stem} 09:31", periods=10, freq="min")
+                if not frame["time"].isin(grid).all():
+                    raise LocalDataError(f"mdhub invalid opening minute timestamps: {path}")
             if frame.duplicated(["code", "time"]).any():
                 raise LocalDataError(f"mdhub duplicate code/time rows: {path}")
             frame = frame.sort_values(["code", "time"]).set_index("code", drop=False)
         return frame
 
-    def _day(self, day, code=None, minute=False, required_codes=None):
+    def _has_open10(self, day):
+        # Pin the choice on first access so a background backfill cannot switch
+        # a trading day's price source between callbacks or history requests.
+        stamp = day.strftime("%Y-%m-%d")
+        if stamp not in self._open10_available:
+            self._open10_available[stamp] = (self.root / "price/1m_open10" / f"{stamp}.parquet").is_file()
+        return self._open10_available[stamp]
+
+    def _day(self, day, code=None, frequency="daily", required_codes=None):
+        minute = frequency != "daily"
         stamp = pd.Timestamp(day).strftime("%Y-%m-%d")
         if code in self._index_codes:
             if minute:
                 raise NotImplementedError(f"mdhub has no intraday index bars for {code}")
             relative = Path("index_price/daily") / code / f"{stamp}.parquet"
         else:
-            relative = Path("price") / ("5m" if minute else "daily") / f"{stamp}.parquet"
+            relative = Path("price") / frequency / f"{stamp}.parquet"
         selection = None
         requested = set(required_codes or ([code] if code else []))
         if minute and self._candidate_codes is not None and requested:
@@ -274,6 +290,22 @@ class MDHubProvider(DataProvider):
         available = [code for code in codes if code in frame.index]
         return frame.loc[available].reset_index(drop=True)
 
+    def _minute_history(self, day, codes, start, end, prefer_open10):
+        def select(frequency):
+            return self._select_codes(self._day(day, frequency=frequency, required_codes=codes), codes)
+
+        first = day + pd.Timedelta(hours=9, minutes=31)
+        last = day + pd.Timedelta(hours=9, minutes=40)
+        if not prefer_open10 or end < first or (start is not None and start > last) or not self._has_open10(day):
+            return select("5m")
+
+        opening = select("1m_open10")
+        # Avoid opening the larger 5m file for a covered morning-only request.
+        # At a shared timestamp, prefer the entire 1m row (including volume).
+        if end <= last and len(opening) == 10 * len(codes):
+            return opening
+        return pd.concat([opening, select("5m")], ignore_index=True).drop_duplicates(["code", "time"])
+
     def get_price(self, security, start_date=None, end_date=None, frequency="daily",
                   fields=None, skip_paused=False, fq="pre", count=None, panel=True,
                   fill_paused=True, pre_factor_ref_date=None, prefer_engine=False,
@@ -283,9 +315,11 @@ class MDHubProvider(DataProvider):
         if count is not None and count <= 0:
             raise ValueError("count must be positive")
         freq = frequency.lower()
-        minute = freq in {"5m", "5min", "1m", "minute", "min"}
+        prefer_open10 = freq in {"1m", "1min", "minute", "min"}
+        minute = prefer_open10 or freq in {"5m", "5min"}
         if not minute and freq not in {"daily", "day", "1d", "d"}:
-            raise NotImplementedError(f"mdhub supports daily and completed 5m bars, not {frequency}")
+            raise NotImplementedError(f"mdhub supports daily, opening 1m and completed 5m bars, not {frequency}")
+        start = pd.Timestamp(start_date) if start_date is not None else None
         end = self._end(end_date)
         codes = list(dict.fromkeys([self._code(security)] if isinstance(security, str) else [self._code(c) for c in security]))
         fields = list(fields or self.DEFAULT_FIELDS)
@@ -304,16 +338,19 @@ class MDHubProvider(DataProvider):
             groups.setdefault(key, []).append(code)
         for day in reversed(days) if count is not None else days:
             for group, members in groups.items():
-                frame = self._day(day, members[0] if group != "stocks" else None, minute, required_codes=members)
-                selected = self._select_codes(frame, members)
+                if minute and group == "stocks":
+                    selected = self._minute_history(day, members, start, end, prefer_open10)
+                else:
+                    frame = self._day(day, members[0] if group != "stocks" else None, "5m" if minute else "daily")
+                    selected = self._select_codes(frame, members)
                 if selected.empty:
                     continue
                 if group != "stocks":
                     selected["factor"] = 1.0
                 if minute:
                     selected = selected[selected["time"] <= end]
-                    if start_date is not None:
-                        selected = selected[selected["time"] >= pd.Timestamp(start_date)]
+                    if start is not None:
+                        selected = selected[selected["time"] >= start]
                     if not selected.empty:
                         daily = self._day(day)
                         selected["factor"] = selected["code"].map(daily["factor"])
@@ -347,8 +384,31 @@ class MDHubProvider(DataProvider):
             return result.reset_index(drop=True)
         return result.pivot(index="time", columns="code", values=fields)
 
+    def _last_bar(self, code, now, day, frequency):
+        frame = self._day(day, code, frequency)
+        if code not in frame.index:
+            return None
+        bars = frame.loc[[code]]
+        offset = int(bars["time"].searchsorted(now, side="right"))
+        return bars.iloc[offset - 1] if offset else None
+
+    def _intraday_price(self, code, now, day, day_open):
+        """Use only completed bars. Never substitute a future close for a missing bar."""
+        clock = now.time()
+        if time(9, 31) <= clock < time(9, 41) and code not in self._index_codes and self._has_open10(day):
+            bar = self._last_bar(code, now, day, "1m_open10")
+            # A gap must not mask a newer, already completed 5m bar.
+            if bar is not None and bar["time"] >= now.floor("5min"):
+                return bar["close"]
+        if clock < time(9, 35):
+            return day_open
+        bar = self._last_bar(code, now, day, "5m")
+        if bar is None:
+            raise LocalDataError(f"mdhub completed 5m quote missing: {code} {now}")
+        return bar["close"]
+
     def get_backtest_current(self, security, current_dt, fq="post"):
-        """Known quote at the clock time: previous close / today's open / last 5m close."""
+        """Known quote at the clock time: previous close, open, completed bar or close."""
         code, now = self._code(security), pd.Timestamp(current_dt)
         day = self._asof_day(now)
         daily = self._day(day, code)
@@ -357,19 +417,13 @@ class MDHubProvider(DataProvider):
         if fq == "post":
             return self._post_current(code, now, day, daily.loc[code])
         row = daily.loc[[code]].reset_index(drop=True)
+        if time(9, 30) <= now.time() < time(15):
+            row["close"] = self._intraday_price(code, now, day, row["open"].iloc[0])
         meta = self._adjust(row, fq, day).iloc[0]
         if now.time() < time(9, 30):
             previous = self.get_trade_days(end_date=day - pd.Timedelta(days=1), count=1)
             price = self.get_price(code, end_date=previous[0], count=1, fields=["close"],
                                    fq=fq, pre_factor_ref_date=day)["close"].iloc[-1]
-        elif now.time() < time(9, 35):
-            price = meta["open"]
-        elif now.time() < time(15):
-            bars = self.get_price(code, start_date=day, end_date=now, frequency="5m",
-                                  fields=["close"], fq=fq, pre_factor_ref_date=day)
-            if bars.empty:
-                raise LocalDataError(f"mdhub completed 5m quote missing: {code} {now}")
-            price = bars["close"].iloc[-1]
         else:
             price = meta["close"]
         if not np.isfinite(price) or price <= 0:
@@ -392,15 +446,8 @@ class MDHubProvider(DataProvider):
                 price = frame.loc[code, "close"]
             else:
                 price = self.get_price(code, end_date=previous, count=1, fields=["close"], fq="post")["close"].iloc[-1]
-        elif now.time() < time(9, 35):
-            price = meta["open"]
         elif now.time() < time(15):
-            frame = self._day(day, code, minute=True)
-            bars = frame.loc[[code]] if code in frame.index else frame.iloc[:0]
-            offset = int(bars["time"].searchsorted(now, side="right"))
-            if not offset:
-                raise LocalDataError(f"mdhub completed 5m quote missing: {code} {now}")
-            price = bars["close"].iloc[offset - 1]
+            price = self._intraday_price(code, now, day, meta["open"])
         else:
             price = meta["close"]
         if not np.isfinite(price) or price <= 0:
