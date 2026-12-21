@@ -225,6 +225,99 @@ def test_open30_backfill_pinned_until_next_run_and_history_isolated(local_provid
         assert warm.get_price(**kwargs, frequency="5m").close.tolist() == [108, 112, 115]
 
 
+def write_full_day(provider):
+    path = provider.root / "price/1m/2024-01-03.parquet"
+    path.parent.mkdir(exist_ok=True)
+    ticks = pd.date_range("2024-01-03 09:31", periods=120, freq="min").append(
+        pd.date_range("2024-01-03 13:01", periods=120, freq="min"))
+    frame = pd.DataFrame(dict(time=ticks, code="600000.XSHG", open=110, high=181, low=109,
+                              close=[n / 10 for n in range(1200, 1440)], volume=10, money=1200,
+                              high_limit=200, low_limit=50, paused=0))
+    frame.iloc[::-1].to_parquet(path, index=False)
+    return path
+
+
+@pytest.mark.parametrize("clock,price", [
+    ("09:30:59", 110), ("09:34:59", 120.3), ("09:35", 120.4), ("09:36", 120.5),
+    ("10:00", 122.9), ("10:01", 123), ("11:30", 131.9), ("12:45", 131.9),
+    ("13:00:59", 131.9), ("13:01", 132), ("13:34", 135.3), ("14:59:59", 143.8), ("15:00", 118),
+])
+def test_full_minute_clock_and_matching(local_provider, clock, price):
+    write_full_day(local_provider)
+    write_opening(local_provider, 30)
+    write_opening(local_provider)
+    now = DateTime.fromisoformat("2024-01-03 " + clock)
+    set_option("backtest_price_fq", "post")
+    api.set_current_context(Context(Portfolio(), now))
+    assert api.get_current_data()["600000.XSHG"].last_price == price
+    assert BacktestEngine()._resolve_base_exec_price("600000.XSHG", now, "post") == price
+    assert local_provider.get_backtest_current("600000.SH", now, fq=None)["last_price"] == price / 4
+    manifest = local_provider.cache_manifest()
+    assert manifest["open30_dates"] == manifest["open10_dates"] == []
+
+
+def test_full_minute_sparse_fallback_by_symbol_and_timestamp(local_provider):
+    add_second_stock(local_provider)
+    write_opening(local_provider)
+    half = write_opening(local_provider, 30)
+    full = write_full_day(local_provider)
+    for path, missing in [(full, ["09:36", "09:37", "09:40"]), (half, ["09:37", "09:40"]),
+                          (local_provider.root / "price/1m_open10/2024-01-03.parquet", ["09:40"])]:
+        frame = pd.read_parquet(path)
+        frame[~frame.time.dt.strftime("%H:%M").isin(missing)].to_parquet(path, index=False)
+    p = cached_provider(local_provider, ["600000.SH"])
+    for clock, expected in [("09:35", 120.4), ("09:36", 156), ("09:37", 127), ("09:40", 115)]:
+        assert p.get_backtest_current("600000.SH", "2024-01-03 " + clock)["last_price"] == expected
+    assert p.get_backtest_current("000001.SZ", "2024-01-03 09:36")["last_price"] == 212
+    history = p.get_price(["600000.SH", "000001.SZ"], start_date="2024-01-03 09:35",
+                          end_date="2024-01-03 09:40", frequency="1min", fields=["close", "volume"],
+                          fq="post", panel=False)
+    first = history[history.code == "600000.XSHG"]
+    assert first.close.tolist() == [120.4, 156, 127, 120.7, 120.8, 115]
+    assert first.volume.tolist() == [10, 100, 100, 10, 10, 1000]
+    assert history[history.code == "000001.XSHE"].close.tolist() == [212, 215]
+
+
+def test_full_minute_backfill_pinned_and_cache_isolated(local_provider):
+    write_opening(local_provider, 30)
+    old = cached_provider(local_provider)
+    assert old.get_backtest_current("600000.SH", "2024-01-03 10:01")["last_price"] == 115
+    write_full_day(local_provider)
+    assert old.get_backtest_current("600000.SH", "2024-01-03 09:36")["last_price"] == 156
+    assert old.cache_manifest()["full_1m_dates"] == []
+    fresh = cached_provider(local_provider)
+    kwargs = dict(security="600000.SH", start_date="2024-01-03", end_date="2024-01-03",
+                  fields=["close"], fq="post")
+    full = fresh.get_price(**kwargs, frequency="minute")
+    assert len(full) == 240 and full.index.is_unique and full.index.is_monotonic_increasing
+    assert fresh.cache_manifest()["full_1m_dates"] == ["2024-01-03"]
+    assert fresh.io_stats["minute_source_rows"] == 240
+    assert fresh.get_price(**kwargs, frequency="5m").close.tolist() == [112, 115, 118]
+    warm = cached_provider(local_provider)
+    with patch("pandas.read_parquet", side_effect=AssertionError("unexpected reread")):
+        assert warm.get_price(**kwargs, frequency="5min").close.tolist() == [112, 115, 118]
+        pd.testing.assert_frame_equal(warm.get_price(**kwargs, frequency="min"), full)
+
+
+def test_full_minute_across_lunch_and_days_without_coarse_file(local_provider):
+    write_full_day(local_provider)
+    (local_provider.root / "price/5m/2024-01-03.parquet").unlink()
+    kwargs = dict(security="600000.SH", count=3, frequency="1m", fields=["close"], fq="post")
+    assert local_provider.get_price(**kwargs, end_date="2024-01-03 13:01").close.tolist() == [131.8, 131.9, 132]
+    assert local_provider.get_price(**kwargs, end_date="2024-01-04 09:35").close.tolist() == [143.8, 143.9, 122]
+    assert local_provider.get_backtest_current("600000.SH", "2024-01-03 13:00")["last_price"] == 131.9
+
+
+@pytest.mark.parametrize("bad_time", ["09:30", "11:31", "13:00", "15:01"])
+def test_full_minute_invalid_grid_rejected(local_provider, bad_time):
+    path = write_full_day(local_provider)
+    frame = pd.read_parquet(path)
+    frame.loc[0, "time"] = pd.Timestamp("2024-01-03 " + bad_time)
+    frame.to_parquet(path, index=False)
+    with pytest.raises(LocalDataError, match="full-day minute"):
+        local_provider.get_backtest_current("600000.SH", "2024-01-03 09:36")
+
+
 def test_frames_calendar_and_metadata(local_provider):
     p = local_provider
     frame = p.get_price(["600000.XSHG", "000300.XSHG"], start_date="2024-01-02",
