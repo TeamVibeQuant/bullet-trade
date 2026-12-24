@@ -402,6 +402,7 @@ class LiveEngine:
         self.before_trading_start_func = self._strategy_loader.before_trading_start_func
         self.after_trading_end_func = self._strategy_loader.after_trading_end_func
         module = sys.modules.get("strategy")
+        self._calendar_guard.on_warning = getattr(module, "on_live_warning", None)
         if module:
             self.handle_tick_func = getattr(module, 'handle_tick', None)
             if self.process_initialize_func is None:
@@ -4937,6 +4938,8 @@ class TradingCalendarGuard:
         self.config = config
         self._next_check: Optional[datetime] = None
         self._confirmed_date: Optional[date] = None
+        self._warned_date: Optional[date] = None
+        self.on_warning: Optional[Callable[[str], None]] = None
         self._last_diag_log_time: Optional[datetime] = None
         self._diag_log_interval_seconds: int = 300
 
@@ -4946,22 +4949,44 @@ class TradingCalendarGuard:
             return True
         if self._next_check and now < self._next_check:
             return False
-        if await self._is_trading_day(today):
+        confirmed: Optional[bool] = await self._is_trading_day(today)
+        wait_minutes = max(1, int(self._config_value("calendar_retry_minutes", 1)))
+        next_check = now + timedelta(minutes=wait_minutes)
+        if not confirmed and today.weekday() < 5 and get_data_provider().name == "qmt-remote":
+            # QMT 切日依赖行情连接，不能让夜间重试间隔跨过盘前任务。
+            cutoff = now.replace(hour=8, minute=55, second=0, microsecond=0)
+            if now < cutoff:
+                next_check = min(next_check, cutoff)
+            else:
+                confirmed = self._check_jq_calendar(today)
+                if confirmed is None and now.time() < Time(10):
+                    next_check = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        if confirmed:
             self._confirmed_date = today
             return True
-        wait_minutes = max(1, int(self._config_value("calendar_retry_minutes", 1)))
-        self._next_check = now + timedelta(minutes=wait_minutes)
-        self._log_calendar_diag(
-            now=now,
-            target=today,
-            reason="not_trade_day",
-            extra={
-                "wait_minutes": wait_minutes,
-                "next_check": self._next_check.strftime("%Y-%m-%d %H:%M:%S"),
-            },
-        )
-        log.debug("今日非交易日，下一次检查时间 %s", self._next_check.strftime("%Y-%m-%d %H:%M"))
+        self._next_check = next_check
+        log.debug("未确认今日为交易日，下一次检查时间 %s", next_check.strftime("%Y-%m-%d %H:%M"))
         return False
+
+    def _check_jq_calendar(self, today: date) -> Optional[bool]:
+        """最近交易日早于今天表示休市，查不到日期则继续重试。"""
+        try:
+            days = get_data_provider("jqdata").get_trade_days(end_date=today, count=1)
+            latest = pd.Timestamp(days[-1]).date() if len(days) else None
+        except Exception as exc:
+            log.warning("聚宽交易日历查询失败: %s", exc)
+            latest = None
+        if latest is not None and latest < today:
+            return False
+        confirmed = True if latest == today else None
+        if self._warned_date != today:
+            self._warned_date = today
+            action = "聚宽已确认交易日，按计划调度" if confirmed else "聚宽也未确认，继续重试"
+            message = f"QMT 未确认 {today} 为交易日，{action}，请检查行情连接"
+            log.warning(message)
+            if self.on_warning:
+                self.on_warning(message)
+        return confirmed
 
     async def _is_trading_day(self, target: date) -> bool:
         query = f"{target}~{target}"
@@ -5045,6 +5070,8 @@ class TradingCalendarGuard:
                 reason="get_trade_days_exception",
                 extra={"query": query, "error": repr(exc)},
             )
+        if get_data_provider().name == "qmt-remote":
+            return False
         weekend_skip = bool(self._config_value("calendar_skip_weekend", True))
         if weekend_skip and target.weekday() >= 5:
             self._log_calendar_diag(

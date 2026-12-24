@@ -10,7 +10,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 
 from bullet_trade.core import scheduler, settings
@@ -33,7 +35,7 @@ def strategy(monkeypatch):
                "_can_buy_one_lot"}
     functions = {"normalize_special_list_path", "load_special_lists_from_file",
                  "load_snapshot_excluded_positions", "csi300_phase_buy", "csi300_retry_phase_buy",
-                 "_run_csi300_buy_attempt", "set_schedule", "csi300_daily_before_market",
+                 "_run_csi300_buy_attempt", "_csi300_quote_ready", "set_schedule", "csi300_daily_before_market",
                  "csi300_phase_sell", "csi300_rebalance_existing_positions", "combined_daily_after_market"}
     definitions = []
     for node in tree.body:
@@ -53,6 +55,7 @@ def strategy(monkeypatch):
                              for level in ("info", "warn", "warning", "error")})
     ns = {"Optional": Optional, "Order": Order, "OrderStatus": OrderStatus, "log": log,
           "LIVE_MODE": True, "ONLINE_ENV": False, "LIVE_DEBUG": False,
+          "get_data_provider": lambda: SimpleNamespace(name="offline"),
           "LIVE_DEBUG_ACTUALLY_TRADE": False, "CSI300_BUY_CASH_BUFFER": .995,
           "g": SimpleNamespace(), "os": os, "json": json, "timedelta": timedelta,
           "SYNC_ORDER_WAIT_TIMEOUT": 20, "LOAD_SPECIAL_LIST_FROM_FILE": True,
@@ -347,6 +350,39 @@ def rotation(strategy):
 
     instance._order_target_value = fill
     return context, portfolio, orders
+
+
+@pytest.mark.parametrize("milliseconds", [False, True])
+def test_delayed_qmt_quotes_block_orders_until_fresh_buy_retry(strategy, rotation, milliseconds):
+    instance, ns, _, _ = strategy
+    context, _, orders = rotation
+    context.current_dt = datetime(2026, 12, 24, 9, 34)
+    clock = Mock(wraps=datetime)
+    clock.now.side_effect = lambda: context.current_dt
+    fresh = datetime(2026, 12, 24, 9, 37, 57)
+    tick = Mock(side_effect=[
+        {"dt": "20261223 15:00:00", "last_price": 4000},
+        RuntimeError("offline"),
+        {"dt": "20261224 09:33:00", "last_price": 4000},
+        {"dt": int(fresh.timestamp() * 1000) if milliseconds else "20261224 09:37:57", "last_price": 4000},
+    ])
+    ns.update(dt=SimpleNamespace(datetime=clock), pd=pd, CSI300_MA_INDEX="000300.XSHG",
+              get_data_provider=lambda: SimpleNamespace(name="qmt-remote", get_current_tick=tick),
+              on_live_warning=Mock())
+    instance.phase_sell = Mock()
+    instance.rebalance_existing_positions = Mock()
+    ns["csi300_phase_sell"](context)
+    context.current_dt += timedelta(minutes=1)
+    ns["csi300_rebalance_existing_positions"](context)
+    context.current_dt += timedelta(minutes=1)
+    ns["csi300_phase_buy"](context)
+    instance.phase_sell.assert_not_called()
+    instance.rebalance_existing_positions.assert_not_called()
+    assert not orders
+    context.current_dt += timedelta(minutes=2)
+    ns["csi300_retry_phase_buy"](context)
+    assert len(orders) == 1
+    assert ns["g"].csi300_buy_retry is None
 
 
 def test_nov18_reconciliation_releases_exactly_one_replacement_buy(strategy, rotation, tmp_path):

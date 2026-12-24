@@ -1334,6 +1334,59 @@ async def test_calendar_guard_list_missing_target(monkeypatch):
     assert guard._next_check == monday + timedelta(minutes=1)
 
 
+@pytest.fixture
+def delayed_qmt_calendar(monkeypatch):
+    from unittest.mock import Mock
+
+    qmt = Mock()
+    qmt.name = "qmt-remote"
+    jq = Mock()
+    monkeypatch.setattr("bullet_trade.data.api.get_trade_days", lambda *_: [])
+    monkeypatch.setattr(
+        "bullet_trade.core.live_engine.get_data_provider",
+        lambda name=None: jq if name == "jqdata" else qmt,
+    )
+    guard = TradingCalendarGuard({"calendar_retry_minutes": 20})
+    guard.on_warning = Mock()
+    return guard, jq.get_trade_days
+
+
+@pytest.mark.asyncio
+async def test_delayed_qmt_uses_jq_before_first_task(delayed_qmt_calendar):
+    guard, jq_days = delayed_qmt_calendar
+    morning = datetime(2026, 12, 24, 8, 55)
+    jq_days.return_value = [morning.date()]
+    assert not await guard.ensure_trade_day(morning.replace(minute=52, second=21))
+    assert guard._next_check == morning
+    jq_days.assert_not_called()
+    assert await guard.ensure_trade_day(morning)
+    assert await guard.ensure_trade_day(morning.replace(hour=9, minute=0))
+    jq_days.assert_called_once_with(end_date=morning.date(), count=1)
+    guard.on_warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_calendar_retries_without_assuming_weekday(delayed_qmt_calendar):
+    guard, jq_days = delayed_qmt_calendar
+    now = datetime(2026, 12, 24, 9, 32, 22)
+    jq_days.side_effect = [RuntimeError("offline"), [], [now.date()]]
+    assert not await guard.ensure_trade_day(now)
+    assert guard._next_check == datetime(2026, 12, 24, 9, 33)
+    assert not await guard.ensure_trade_day(guard._next_check)
+    assert await guard.ensure_trade_day(datetime(2026, 12, 24, 9, 34))
+    guard.on_warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_qmt_holiday_keeps_normal_retry_without_alert(delayed_qmt_calendar):
+    guard, jq_days = delayed_qmt_calendar
+    now = datetime(2026, 10, 1, 8, 55)
+    jq_days.return_value = [date(2026, 9, 30)]
+    assert not await guard.ensure_trade_day(now)
+    assert guard._next_check == now + timedelta(minutes=20)
+    guard.on_warning.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_live_engine_waits_for_calendar_retry_when_not_trade_day(tmp_path, monkeypatch):
     strategy = _write_strategy(tmp_path)
